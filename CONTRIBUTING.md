@@ -2,7 +2,7 @@
 
 ## Prerequisites
 
-- Rust 1.86+ with cargo
+- Rust 1.86+ with cargo (see `rust-version` in Cargo.toml for MSRV)
 - Git
 
 ## Development Workflow

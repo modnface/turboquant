@@ -10,6 +10,7 @@ use crate::utils::{inner_product, norm};
 /// Stage 1: TurboQuantMSE with (b-1) bits → x̃_mse, residual r = x - x̃_mse
 /// Stage 2: QJL (1 bit) on the residual r → γ·sign(S·r)
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[must_use]
 pub struct ProdQuantized {
     /// Codebook indices from Stage 1 (MSE quantization with b-1 bits).
     pub mse_indices: Vec<u8>,

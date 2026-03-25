@@ -13,6 +13,7 @@ use crate::utils::norm;
 ///   - `residual_norm`: ‖x‖₂ (or ‖r‖₂ for residuals), needed for reconstruction
 ///   - `dim`: original vector dimension
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[must_use]
 pub struct QJLQuantized {
     /// Sign of each projection: true = +1, false = -1.
     pub signs: Vec<bool>,

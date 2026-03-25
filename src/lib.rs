@@ -44,14 +44,16 @@ pub mod utils;
 
 // Convenient re-exports for the most common types
 pub use batch::{
-    batch_quantize_mse, batch_quantize_prod, BatchQuantizedMSE, BatchQuantizedProd, BatchStats,
+    batch_attention_scores_mse, batch_dequantize_mse, batch_estimate_inner_products,
+    batch_ip_error, batch_mse, batch_quantize_mse, batch_quantize_prod, BatchQuantizedMSE,
+    BatchQuantizedProd, BatchStats,
 };
 pub use bitpack::BitPackedVector;
 pub use codebook::Codebook;
 pub use error::{Result, TurboQuantError};
 pub use kv_cache::{
-    KVCacheConfig, MultiHeadCacheStats, MultiHeadConfig, MultiHeadKVCache, QuantStrategy,
-    QuantizedKVCache,
+    CacheStats, KVCacheConfig, MultiHeadCacheStats, MultiHeadConfig, MultiHeadKVCache,
+    QuantStrategy, QuantizedKVCache,
 };
 pub use polar::{PolarQuant, PolarQuantized};
 pub use qjl::{QJLQuantized, QJL};
