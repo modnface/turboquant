@@ -74,6 +74,12 @@ impl BatchQuantizedMSE {
         self.packed_indices.extend_from_slice(&other.packed_indices);
         Ok(())
     }
+
+    /// Remove the first `n` vectors from the batch (for sliding window eviction).
+    pub fn drain_front(&mut self, n: usize) {
+        let n = n.min(self.packed_indices.len());
+        self.packed_indices.drain(..n);
+    }
 }
 
 /// A batch of Prod-quantized vectors with bit-packed storage.
@@ -137,6 +143,14 @@ impl BatchQuantizedProd {
             .extend_from_slice(&other.packed_qjl_signs);
         self.residual_norms.extend_from_slice(&other.residual_norms);
         Ok(())
+    }
+
+    /// Remove the first `n` vectors from the batch (for sliding window eviction).
+    pub fn drain_front(&mut self, n: usize) {
+        let n = n.min(self.packed_mse_indices.len());
+        self.packed_mse_indices.drain(..n);
+        self.packed_qjl_signs.drain(..n);
+        self.residual_norms.drain(..n);
     }
 }
 

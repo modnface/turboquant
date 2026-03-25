@@ -28,6 +28,9 @@ pub struct KVCacheConfig {
     pub key_strategy: QuantStrategy,
     /// Random seed for quantizer initialization.
     pub seed: u64,
+    /// Maximum number of tokens. When exceeded, oldest tokens are evicted
+    /// (sliding window). 0 means unlimited.
+    pub max_tokens: usize,
 }
 
 impl KVCacheConfig {
@@ -41,6 +44,7 @@ impl KVCacheConfig {
             value_bits: 4,
             key_strategy: QuantStrategy::Prod,
             seed: 42,
+            max_tokens: 0,
         }
     }
 
@@ -65,6 +69,13 @@ impl KVCacheConfig {
     /// Set random seed.
     pub fn with_seed(mut self, seed: u64) -> Self {
         self.seed = seed;
+        self
+    }
+
+    /// Set maximum token capacity (0 = unlimited).
+    /// When the cache exceeds this limit, oldest tokens are evicted.
+    pub fn with_max_tokens(mut self, max_tokens: usize) -> Self {
+        self.max_tokens = max_tokens;
         self
     }
 }
@@ -203,7 +214,57 @@ impl QuantizedKVCache {
             None => self.values = Some(new_vbatch),
         }
 
+        // Evict oldest tokens if over capacity
+        self.evict_if_needed();
+
         Ok(())
+    }
+
+    /// Append a single key-value pair to the cache.
+    ///
+    /// Convenience method for token-by-token generation. Equivalent to
+    /// `append(&[key], &[value])` but avoids slice construction overhead.
+    pub fn push_token(&mut self, key: &[f64], value: &[f64]) -> Result<()> {
+        if key.len() != self.config.dim {
+            return Err(TurboQuantError::DimensionMismatch {
+                expected: self.config.dim,
+                got: key.len(),
+            });
+        }
+        if value.len() != self.config.dim {
+            return Err(TurboQuantError::DimensionMismatch {
+                expected: self.config.dim,
+                got: value.len(),
+            });
+        }
+        self.append(&[key.to_vec()], &[value.to_vec()])
+    }
+
+    /// Evict oldest tokens if the cache exceeds max_tokens.
+    fn evict_if_needed(&mut self) {
+        let max = self.config.max_tokens;
+        if max == 0 || self.num_tokens <= max {
+            return;
+        }
+
+        let excess = self.num_tokens - max;
+
+        match &mut self.keys {
+            Some(QuantizedKeys::MSE(batch)) => batch.drain_front(excess),
+            Some(QuantizedKeys::Prod(batch)) => batch.drain_front(excess),
+            None => {}
+        }
+
+        if let Some(vals) = &mut self.values {
+            vals.drain_front(excess);
+        }
+
+        self.num_tokens = max;
+    }
+
+    /// Returns the maximum token capacity (0 = unlimited).
+    pub fn max_tokens(&self) -> usize {
+        self.config.max_tokens
     }
 
     /// Compute attention scores: inner product of query with each key.
@@ -1051,6 +1112,184 @@ mod tests {
         assert_eq!(scores.len(), 2);
         for head_scores in &scores {
             assert_eq!(head_scores.len(), 4);
+        }
+    }
+
+    // -- Sliding window / push_token tests --
+
+    #[test]
+    fn test_push_token() {
+        let config = KVCacheConfig::new(64)
+            .with_key_bits(4)
+            .with_value_bits(4)
+            .with_key_strategy(QuantStrategy::MSE);
+
+        let mut cache = QuantizedKVCache::new(config).unwrap();
+        assert_eq!(cache.num_tokens(), 0);
+
+        let keys = random_unit_vectors(64, 5, 1);
+        let values = random_unit_vectors(64, 5, 2);
+
+        for i in 0..5 {
+            cache.push_token(&keys[i], &values[i]).unwrap();
+        }
+        assert_eq!(cache.num_tokens(), 5);
+
+        // Should produce valid attention scores
+        let query = &random_unit_vectors(64, 1, 99)[0];
+        let scores = cache.attention_scores(query).unwrap();
+        assert_eq!(scores.len(), 5);
+    }
+
+    #[test]
+    fn test_sliding_window_eviction() {
+        let config = KVCacheConfig::new(64)
+            .with_key_bits(4)
+            .with_value_bits(4)
+            .with_key_strategy(QuantStrategy::MSE)
+            .with_max_tokens(5);
+
+        let mut cache = QuantizedKVCache::new(config).unwrap();
+        assert_eq!(cache.max_tokens(), 5);
+
+        // Add 5 tokens — should all fit
+        let keys = random_unit_vectors(64, 5, 1);
+        let vals = random_unit_vectors(64, 5, 2);
+        cache.append(&keys, &vals).unwrap();
+        assert_eq!(cache.num_tokens(), 5);
+
+        // Add 3 more — should evict 3 oldest
+        let keys2 = random_unit_vectors(64, 3, 3);
+        let vals2 = random_unit_vectors(64, 3, 4);
+        cache.append(&keys2, &vals2).unwrap();
+        assert_eq!(cache.num_tokens(), 5);
+
+        // Attention scores should have exactly 5 results
+        let query = &random_unit_vectors(64, 1, 99)[0];
+        let scores = cache.attention_scores(query).unwrap();
+        assert_eq!(scores.len(), 5);
+    }
+
+    #[test]
+    fn test_sliding_window_token_by_token() {
+        let config = KVCacheConfig::new(32)
+            .with_key_bits(4)
+            .with_value_bits(4)
+            .with_key_strategy(QuantStrategy::MSE)
+            .with_max_tokens(3);
+
+        let mut cache = QuantizedKVCache::new(config).unwrap();
+
+        let keys = random_unit_vectors(32, 10, 1);
+        let vals = random_unit_vectors(32, 10, 2);
+
+        // Push 10 tokens one by one, cache should never exceed 3
+        for i in 0..10 {
+            cache.push_token(&keys[i], &vals[i]).unwrap();
+            assert!(
+                cache.num_tokens() <= 3,
+                "token {}: count={}, expected <=3",
+                i,
+                cache.num_tokens()
+            );
+        }
+        assert_eq!(cache.num_tokens(), 3);
+
+        let recon = cache.reconstruct_values().unwrap();
+        assert_eq!(recon.len(), 3);
+    }
+
+    #[test]
+    fn test_sliding_window_prod_strategy() {
+        let config = KVCacheConfig::new(64)
+            .with_key_bits(3)
+            .with_key_strategy(QuantStrategy::Prod)
+            .with_max_tokens(4);
+
+        let mut cache = QuantizedKVCache::new(config).unwrap();
+
+        let keys = random_unit_vectors(64, 6, 1);
+        let vals = random_unit_vectors(64, 6, 2);
+        cache.append(&keys, &vals).unwrap();
+        assert_eq!(cache.num_tokens(), 4); // 6 added, max 4 → evicted 2
+
+        let query = &random_unit_vectors(64, 1, 99)[0];
+        let scores = cache.attention_scores(query).unwrap();
+        assert_eq!(scores.len(), 4);
+    }
+
+    #[test]
+    fn test_unlimited_capacity() {
+        // max_tokens = 0 means unlimited
+        let config = KVCacheConfig::new(32)
+            .with_key_strategy(QuantStrategy::MSE)
+            .with_max_tokens(0);
+
+        let mut cache = QuantizedKVCache::new(config).unwrap();
+
+        let keys = random_unit_vectors(32, 100, 1);
+        let vals = random_unit_vectors(32, 100, 2);
+        cache.append(&keys, &vals).unwrap();
+        assert_eq!(cache.num_tokens(), 100);
+    }
+
+    #[test]
+    fn test_push_token_dimension_mismatch() {
+        let config = KVCacheConfig::new(64).with_key_strategy(QuantStrategy::MSE);
+        let mut cache = QuantizedKVCache::new(config).unwrap();
+
+        let bad_key = vec![0.0; 32];
+        let good_val = random_unit_vectors(64, 1, 1).into_iter().next().unwrap();
+        assert!(cache.push_token(&bad_key, &good_val).is_err());
+
+        let good_key = random_unit_vectors(64, 1, 1).into_iter().next().unwrap();
+        let bad_val = vec![0.0; 32];
+        assert!(cache.push_token(&good_key, &bad_val).is_err());
+    }
+
+    #[test]
+    fn test_sliding_window_values_are_newest() {
+        // After eviction, the remaining tokens should be the most recent ones.
+        // We verify by checking that attention scores correspond to the latest keys.
+        let dim = 32;
+        let config = KVCacheConfig::new(dim)
+            .with_key_bits(4)
+            .with_value_bits(4)
+            .with_key_strategy(QuantStrategy::MSE)
+            .with_max_tokens(2);
+
+        let mut cache = QuantizedKVCache::new(config).unwrap();
+
+        // Push 3 tokens: key0, key1, key2. Only key1, key2 should survive.
+        let keys = random_unit_vectors(dim, 3, 1);
+        let vals = random_unit_vectors(dim, 3, 2);
+
+        for i in 0..3 {
+            cache.push_token(&keys[i], &vals[i]).unwrap();
+        }
+        assert_eq!(cache.num_tokens(), 2);
+
+        // Build a separate cache with just key1, key2 for comparison
+        let config2 = KVCacheConfig::new(dim)
+            .with_key_bits(4)
+            .with_value_bits(4)
+            .with_key_strategy(QuantStrategy::MSE);
+        let mut cache2 = QuantizedKVCache::new(config2).unwrap();
+        cache2.append(&keys[1..3], &vals[1..3]).unwrap();
+
+        let query = &random_unit_vectors(dim, 1, 99)[0];
+        let scores1 = cache.attention_scores(query).unwrap();
+        let scores2 = cache2.attention_scores(query).unwrap();
+
+        assert_eq!(scores1.len(), scores2.len());
+        for (a, b) in scores1.iter().zip(scores2.iter()) {
+            assert!(
+                (a - b).abs() < 1e-10,
+                "evicted cache={}, fresh cache={}, diff={}",
+                a,
+                b,
+                (a - b).abs()
+            );
         }
     }
 }
