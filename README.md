@@ -2,20 +2,6 @@
 
 TurboQuant is a Rust library for research-grade vector quantization of LLM KV-cache style vectors, with CPU SIMD kernels, an experimental WGPU batch backend, and benchmark tooling for synthetic and model-derived traces.
 
-## Status
-
-As of 2026-03-25, this project is **alpha**. It is suitable for local research, benchmark work, and library integration experiments. It is **not yet suitable** as a drop-in production inference backend for a serving system. Known limitations include the experimental WGPU path, model-agnostic pre-RoPE trace handling, and unresolved dependency-risk warnings in optional transitive GPU crates.
-
-## Why It Exists
-
-This crate exists to make TurboQuant-style KV-cache compression practical to evaluate from Rust without rebuilding the surrounding quantization math, packed storage, or benchmark harness for every experiment.
-
-## Who It Is For
-
-- Researchers evaluating KV-cache compression quality and memory tradeoffs.
-- Infra engineers prototyping quantized attention storage or retrieval paths.
-- Contributors who want a typed, test-covered Rust implementation instead of notebook code.
-
 ## Installation
 
 ```toml
