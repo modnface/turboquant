@@ -27,7 +27,7 @@ use turboquant::TurboQuantError;
 
 #[derive(Parser, Debug)]
 #[command(
-    about = "Benchmark TurboQuant on synthetic workloads, exported traces, and real tract/ONNX decoder runs"
+    about = "Benchmark TurboQuant on synthetic workloads, exported traces, and real ONNX Runtime decoder runs"
 )]
 struct Args {
     #[arg(long, value_enum, default_value_t = WorkloadArg::Synthetic)]
@@ -203,6 +203,8 @@ struct BenchmarkReport {
     mode: String,
     rows: Vec<BenchmarkRow>,
 }
+
+const REAL_MODEL_BACKEND: &str = "onnxruntime-cpu";
 
 #[derive(Debug, Clone, Copy)]
 enum Algorithm {
@@ -616,7 +618,7 @@ fn build_real_model_exact_row(
         model: Some(model_id.to_string()),
         eval_mode: mode.as_str().to_string(),
         algorithm: Some("ExactCache".to_string()),
-        backend: "tract-cpu".to_string(),
+        backend: REAL_MODEL_BACKEND.to_string(),
         bits: None,
         value_bits: None,
         dim: None,
@@ -673,7 +675,7 @@ fn build_real_model_quantized_row(
         model: Some(model_id.to_string()),
         eval_mode: mode.as_str().to_string(),
         algorithm: Some(strategy.algorithm_name().to_string()),
-        backend: "tract-cpu".to_string(),
+        backend: REAL_MODEL_BACKEND.to_string(),
         bits: Some(bits),
         value_bits: Some(value_bits),
         dim: None,
@@ -733,7 +735,7 @@ fn build_real_model_compare_row(
         model: Some(model_id.to_string()),
         eval_mode: "compare".to_string(),
         algorithm: Some(strategy.algorithm_name().to_string()),
-        backend: "tract-cpu".to_string(),
+        backend: REAL_MODEL_BACKEND.to_string(),
         bits: Some(bits),
         value_bits: Some(value_bits),
         dim: None,

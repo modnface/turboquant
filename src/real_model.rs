@@ -1,11 +1,17 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::Instant;
 
+use ort::{
+    memory::Allocator,
+    session::{Session, SessionInputValue, SessionOutputs},
+    tensor::TensorElementType,
+    value::{DynValue, Tensor, ValueType},
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokenizers::Tokenizer;
-use tract_onnx::prelude::*;
 
 use crate::error::{Result, TurboQuantError};
 use crate::kv_cache::{KVCacheConfig, MultiHeadConfig, MultiHeadKVCache, QuantStrategy};
@@ -18,45 +24,43 @@ const SUPPORTED_MODEL_FILES: &[&str] = &[
     "model.onnx",
 ];
 
-/// Lightweight open-source models with documented ONNX export recipes.
+/// Lightweight open-source models verified on TurboQuant's ONNX Runtime path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SupportedRealModel {
+    DistilGpt2,
     SmolLlm2_135MInstruct,
-    Qwen2_5_0_5BInstruct,
 }
 
 impl SupportedRealModel {
     /// Canonical Hugging Face model id.
     pub fn model_id(self) -> &'static str {
         match self {
+            Self::DistilGpt2 => "distilgpt2",
             Self::SmolLlm2_135MInstruct => "HuggingFaceTB/SmolLM2-135M-Instruct",
-            Self::Qwen2_5_0_5BInstruct => "Qwen/Qwen2.5-0.5B-Instruct",
         }
     }
 
     /// Short preset label used by docs and scripts.
     pub fn preset_name(self) -> &'static str {
         match self {
+            Self::DistilGpt2 => "distilgpt2",
             Self::SmolLlm2_135MInstruct => "smollm2-135m-instruct",
-            Self::Qwen2_5_0_5BInstruct => "qwen2.5-0.5b-instruct",
         }
     }
 
     /// Human-readable description.
     pub fn description(self) -> &'static str {
         match self {
-            Self::SmolLlm2_135MInstruct => "small SmolLM2 instruct model that is practical on CPU",
-            Self::Qwen2_5_0_5BInstruct => {
-                "Qwen 0.5B instruct model for heavier developer-machine evaluation"
-            }
+            Self::DistilGpt2 => "small GPT-2-family baseline verified on CPU",
+            Self::SmolLlm2_135MInstruct => "small SmolLM2 instruct model verified on CPU",
         }
     }
 
     /// Supported preset list.
     pub fn all() -> &'static [SupportedRealModel] {
         &[
+            SupportedRealModel::DistilGpt2,
             SupportedRealModel::SmolLlm2_135MInstruct,
-            SupportedRealModel::Qwen2_5_0_5BInstruct,
         ]
     }
 }
@@ -145,17 +149,17 @@ pub struct RealModelTrace {
     pub kv_cache: KvCacheUsage,
 }
 
-/// Tract-based ONNX runtime for end-to-end decoder-only model evaluation.
+/// ONNX Runtime-backed executor for end-to-end decoder-only model evaluation.
 ///
 /// This path is CPU-oriented and intentionally separate from the existing Burn/WGPU
 /// batch helpers. Burn remains the optional experimental GPU path for quantization
-/// kernels, while real decoder execution uses `tract` because it is currently the
-/// cleaner Rust path for ONNX causal-LM inference with explicit past-key-values.
+/// kernels, while full decoder execution uses ONNX Runtime because it is materially
+/// more robust than the previous tract-based path on real exported graphs.
 pub struct RealModelRunner {
     model_dir: PathBuf,
     spec: DecoderSpec,
     tokenizer: Tokenizer,
-    model: InferenceModel,
+    session: Mutex<Session>,
     io: DecoderIoLayout,
 }
 
@@ -183,16 +187,20 @@ impl RealModelRunner {
         })?;
 
         let onnx_path = resolve_onnx_path(&model_dir)?;
-        let model = tract_onnx::onnx()
-            .model_for_path(&onnx_path)
+        let session = Session::builder()
+            .map_err(onnx_error)?
+            // Sequence length changes every decode step, so fixed memory patterns are a bad fit.
+            .with_memory_pattern(false)
+            .map_err(onnx_error)?
+            .commit_from_file(&onnx_path)
             .map_err(onnx_error)?;
-        let io = DecoderIoLayout::infer(&model, &spec)?;
+        let io = DecoderIoLayout::infer(&session, &spec)?;
 
         Ok(Self {
             model_dir,
             spec,
             tokenizer,
-            model,
+            session: Mutex::new(session),
             io,
         })
     }
@@ -318,110 +326,81 @@ impl RealModelRunner {
         &self,
         input_ids: &[u32],
         past_len: usize,
-        past_tensors: Vec<(usize, TValue)>,
+        past_tensors: Vec<(String, Tensor<f32>)>,
     ) -> Result<ModelRunOutputs> {
-        let mut inputs = vec![None; self.io.input_count];
+        let mut inputs = Vec::with_capacity(self.io.input_slots.len() + past_tensors.len());
 
         for slot in &self.io.input_slots {
-            match &slot.role {
+            let value: SessionInputValue<'static> = match &slot.role {
                 InputRole::InputIds => {
                     let values: Vec<i64> = input_ids.iter().map(|value| *value as i64).collect();
-                    inputs[slot.index] = Some(
-                        Tensor::from_shape(&[1, input_ids.len()], &values)
-                            .map_err(onnx_error)?
-                            .into(),
-                    );
+                    Tensor::from_array(([1_usize, input_ids.len()], values))
+                        .map_err(onnx_error)?
+                        .into()
                 }
                 InputRole::AttentionMask => {
                     let total = past_len + input_ids.len();
                     let values = vec![1_i64; total];
-                    inputs[slot.index] = Some(
-                        Tensor::from_shape(&[1, total], &values)
-                            .map_err(onnx_error)?
-                            .into(),
-                    );
+                    Tensor::from_array(([1_usize, total], values))
+                        .map_err(onnx_error)?
+                        .into()
                 }
                 InputRole::PositionIds => {
                     let values: Vec<i64> = (0..input_ids.len())
                         .map(|offset| (past_len + offset) as i64)
                         .collect();
-                    inputs[slot.index] = Some(
-                        Tensor::from_shape(&[1, input_ids.len()], &values)
-                            .map_err(onnx_error)?
-                            .into(),
-                    );
+                    Tensor::from_array(([1_usize, input_ids.len()], values))
+                        .map_err(onnx_error)?
+                        .into()
                 }
                 InputRole::TokenTypeIds => {
                     let values = vec![0_i64; input_ids.len()];
-                    inputs[slot.index] = Some(
-                        Tensor::from_shape(&[1, input_ids.len()], &values)
-                            .map_err(onnx_error)?
-                            .into(),
-                    );
+                    Tensor::from_array(([1_usize, input_ids.len()], values))
+                        .map_err(onnx_error)?
+                        .into()
                 }
                 InputRole::CachePosition { rank } => {
                     let values: Vec<i64> = (0..input_ids.len())
                         .map(|offset| (past_len + offset) as i64)
                         .collect();
-                    let tensor = if *rank == 1 {
-                        Tensor::from_shape(&[input_ids.len()], &values).map_err(onnx_error)?
+                    if *rank == 1 {
+                        Tensor::from_array(([input_ids.len()], values))
+                            .map_err(onnx_error)?
+                            .into()
                     } else {
-                        Tensor::from_shape(&[1, input_ids.len()], &values).map_err(onnx_error)?
-                    };
-                    inputs[slot.index] = Some(tensor.into());
+                        Tensor::from_array(([1_usize, input_ids.len()], values))
+                            .map_err(onnx_error)?
+                            .into()
+                    }
                 }
                 InputRole::UseCacheBranch { datum } => {
-                    let enabled = if past_len == 0 { 0_i64 } else { 1_i64 };
-                    let tensor = match datum {
-                        ScalarDatum::Bool => {
-                            Tensor::from_shape(&[], &[past_len > 0]).map_err(onnx_error)?
-                        }
-                        ScalarDatum::I32 => {
-                            Tensor::from_shape(&[], &[enabled as i32]).map_err(onnx_error)?
-                        }
-                        ScalarDatum::I64 => {
-                            Tensor::from_shape(&[], &[enabled]).map_err(onnx_error)?
-                        }
-                    };
-                    inputs[slot.index] = Some(tensor.into());
+                    let enabled = past_len > 0;
+                    match datum {
+                        ScalarDatum::Bool => Tensor::from_array(((), vec![enabled]))
+                            .map_err(onnx_error)?
+                            .into(),
+                        ScalarDatum::I32 => Tensor::from_array(((), vec![enabled as i32]))
+                            .map_err(onnx_error)?
+                            .into(),
+                        ScalarDatum::I64 => Tensor::from_array(((), vec![enabled as i64]))
+                            .map_err(onnx_error)?
+                            .into(),
+                    }
                 }
-                InputRole::Past => {}
-            }
+            };
+            inputs.push((slot.name.clone(), value));
         }
 
-        for (index, tensor) in past_tensors {
-            inputs[index] = Some(tensor);
+        for (name, tensor) in past_tensors {
+            inputs.push((name, tensor.into()));
         }
 
-        let concrete_inputs = inputs
-            .into_iter()
-            .enumerate()
-            .map(|(index, value)| {
-                value.ok_or_else(|| {
-                    TurboQuantError::Internal(format!(
-                        "missing ONNX input tensor for slot {} ({})",
-                        index,
-                        self.io.input_name(index).unwrap_or("unknown")
-                    ))
-                })
-            })
-            .collect::<Result<TVec<_>>>()?;
-
-        let runnable = self.runnable_for_inputs(&concrete_inputs)?;
-        let outputs = runnable.run(concrete_inputs).map_err(onnx_error)?;
-        ModelRunOutputs::from_outputs(outputs, &self.io, &self.spec)
-    }
-
-    fn runnable_for_inputs(&self, inputs: &TVec<TValue>) -> Result<TypedRunnableModel<TypedModel>> {
-        let mut model = self.model.clone();
-        for (index, value) in inputs.iter().enumerate() {
-            let tensor = value.clone().into_tensor();
-            model
-                .set_input_fact(index, InferenceFact::dt_shape_from_tensor(&tensor))
-                .map_err(onnx_error)?;
-        }
-        let typed = model.into_typed().map_err(onnx_error)?;
-        typed.into_runnable().map_err(onnx_error)
+        let mut session = self
+            .session
+            .lock()
+            .map_err(|_| TurboQuantError::Internal("onnxruntime session lock poisoned".into()))?;
+        let outputs = session.run(inputs).map_err(onnx_error)?;
+        ModelRunOutputs::from_outputs(&outputs, &self.io, &self.spec)
     }
 }
 
@@ -447,7 +426,7 @@ impl CacheState {
         }
     }
 
-    fn as_past_tensors(&self, io: &DecoderIoLayout) -> Result<Vec<(usize, TValue)>> {
+    fn as_past_tensors(&self, io: &DecoderIoLayout) -> Result<Vec<(String, Tensor<f32>)>> {
         match self {
             Self::Exact(cache) => cache.as_past_tensors(io),
             Self::Quantized(cache) => cache.as_past_tensors(io),
@@ -483,7 +462,7 @@ impl ExactPastKeyValues {
         }
     }
 
-    fn as_past_tensors(&self, io: &DecoderIoLayout) -> Result<Vec<(usize, TValue)>> {
+    fn as_past_tensors(&self, io: &DecoderIoLayout) -> Result<Vec<(String, Tensor<f32>)>> {
         io.past_inputs
             .iter()
             .map(|slot| {
@@ -494,7 +473,7 @@ impl ExactPastKeyValues {
                     ))
                 })?;
                 let tensor = layer.build_tensor(slot)?;
-                Ok((slot.index, tensor.into()))
+                Ok((slot.name.clone(), tensor))
             })
             .collect()
     }
@@ -563,7 +542,7 @@ impl ExactLayerCache {
         Ok(())
     }
 
-    fn build_tensor(&self, slot: &PastInputSlot) -> Result<Tensor> {
+    fn build_tensor(&self, slot: &PastInputSlot) -> Result<Tensor<f32>> {
         let (token_major, layout_hint) = match slot.kind {
             CacheTensorKind::Key => (&self.key_token_major, self.observed_key_layout),
             CacheTensorKind::Value => (&self.value_token_major, self.observed_value_layout),
@@ -601,7 +580,7 @@ impl QuantizedPastKeyValues {
         Ok(Self { layers })
     }
 
-    fn as_past_tensors(&self, io: &DecoderIoLayout) -> Result<Vec<(usize, TValue)>> {
+    fn as_past_tensors(&self, io: &DecoderIoLayout) -> Result<Vec<(String, Tensor<f32>)>> {
         io.past_inputs
             .iter()
             .map(|slot| {
@@ -612,7 +591,7 @@ impl QuantizedPastKeyValues {
                     ))
                 })?;
                 let tensor = layer.build_tensor(slot)?;
-                Ok((slot.index, tensor.into()))
+                Ok((slot.name.clone(), tensor))
             })
             .collect()
     }
@@ -737,7 +716,7 @@ impl QuantizedLayerCache {
         Ok(())
     }
 
-    fn build_tensor(&self, slot: &PastInputSlot) -> Result<Tensor> {
+    fn build_tensor(&self, slot: &PastInputSlot) -> Result<Tensor<f32>> {
         let layout = slot
             .layout
             .or(match slot.kind {
@@ -948,73 +927,60 @@ struct GenerationConfig {
 
 #[derive(Debug, Clone)]
 struct DecoderIoLayout {
-    input_count: usize,
-    input_names: Vec<String>,
     input_slots: Vec<ModelInputSlot>,
     past_inputs: Vec<PastInputSlot>,
-    logits_index: usize,
+    logits_name: String,
     present_outputs: Vec<PresentOutputSlot>,
 }
 
 impl DecoderIoLayout {
-    fn infer(model: &InferenceModel, spec: &DecoderSpec) -> Result<Self> {
-        let mut input_names = vec![String::new(); model.input_outlets().map_err(onnx_error)?.len()];
+    fn infer(session: &Session, spec: &DecoderSpec) -> Result<Self> {
         let mut input_slots = Vec::new();
         let mut past_inputs = Vec::new();
         let mut unknown_inputs = Vec::new();
+        let mut saw_input_ids = false;
 
-        for (index, outlet) in model
-            .input_outlets()
-            .map_err(onnx_error)?
-            .iter()
-            .copied()
-            .enumerate()
-        {
-            let node = model.node(outlet.node);
-            let name = node.name.clone();
-            input_names[index] = name.clone();
-            let typed_fact = model
-                .outlet_fact(outlet)
-                .map_err(onnx_error)?
-                .to_typed_fact()
-                .map_err(onnx_error)?;
-            let fact = typed_fact.as_ref();
+        for input in &session.inputs {
+            let name = input.name.clone();
             let role = if name == "input_ids" {
-                InputRole::InputIds
+                saw_input_ids = true;
+                Some(InputRole::InputIds)
             } else if name == "attention_mask" {
-                InputRole::AttentionMask
+                Some(InputRole::AttentionMask)
             } else if name == "position_ids" {
-                InputRole::PositionIds
+                Some(InputRole::PositionIds)
             } else if name == "token_type_ids" {
-                InputRole::TokenTypeIds
+                Some(InputRole::TokenTypeIds)
             } else if name == "cache_position" {
-                InputRole::CachePosition {
-                    rank: fact_rank(fact),
-                }
+                Some(InputRole::CachePosition {
+                    rank: tensor_rank(&input.input_type, "cache_position")?,
+                })
             } else if name == "use_cache_branch" {
-                InputRole::UseCacheBranch {
-                    datum: scalar_datum(fact)?,
-                }
+                Some(InputRole::UseCacheBranch {
+                    datum: scalar_datum(&input.input_type)?,
+                })
             } else if let Some((layer, kind)) = parse_past_input(&name) {
-                let slot = PastInputSlot {
-                    index,
+                past_inputs.push(PastInputSlot {
+                    name: name.clone(),
                     layer,
                     kind,
-                    layout: infer_cache_layout_from_fact(
-                        fact,
+                    layout: infer_cache_layout_from_value_type(
+                        &input.input_type,
                         spec.num_key_value_heads,
                         spec.head_dim,
                     ),
                     num_heads: spec.num_key_value_heads,
                     head_dim: spec.head_dim,
-                };
-                past_inputs.push(slot);
-                InputRole::Past
+                });
+                None
             } else {
                 unknown_inputs.push(name.clone());
-                continue;
+                None
             };
-            input_slots.push(ModelInputSlot { index, role });
+
+            if let Some(role) = role {
+                input_slots.push(ModelInputSlot { name, role });
+            }
         }
 
         if !unknown_inputs.is_empty() {
@@ -1023,53 +989,42 @@ impl DecoderIoLayout {
                 unknown_inputs.join(", ")
             )));
         }
+        if !saw_input_ids {
+            return Err(TurboQuantError::UnsupportedModel(
+                "ONNX model is missing input_ids".into(),
+            ));
+        }
 
-        let mut logits_index = None;
+        let mut logits_name = None;
         let mut present_outputs = Vec::new();
-        for (index, outlet) in model
-            .output_outlets()
-            .map_err(onnx_error)?
-            .iter()
-            .copied()
-            .enumerate()
-        {
-            let name = model
-                .outlet_label(outlet)
-                .map(str::to_string)
-                .unwrap_or_else(|| model.node(outlet.node).name.clone());
+        for output in &session.outputs {
+            let name = output.name.clone();
             if name == "logits" {
-                logits_index = Some(index);
+                logits_name = Some(name);
             } else if let Some((layer, kind)) = parse_present_output(&name) {
-                present_outputs.push(PresentOutputSlot { index, layer, kind });
+                present_outputs.push(PresentOutputSlot { name, layer, kind });
             }
         }
 
-        let logits_index = logits_index.ok_or_else(|| {
+        let logits_name = logits_name.ok_or_else(|| {
             TurboQuantError::UnsupportedModel("ONNX model is missing logits output".into())
         })?;
 
         validate_cache_io(&past_inputs, &present_outputs, spec.num_hidden_layers)?;
-        past_inputs.sort_by_key(|slot| slot.index);
-        present_outputs.sort_by_key(|slot| slot.index);
+        present_outputs.sort_by(|left, right| left.name.cmp(&right.name));
 
         Ok(Self {
-            input_count: input_names.len(),
-            input_names,
             input_slots,
             past_inputs,
-            logits_index,
+            logits_name,
             present_outputs,
         })
-    }
-
-    fn input_name(&self, index: usize) -> Option<&str> {
-        self.input_names.get(index).map(String::as_str)
     }
 }
 
 #[derive(Debug, Clone)]
 struct ModelInputSlot {
-    index: usize,
+    name: String,
     role: InputRole,
 }
 
@@ -1081,10 +1036,9 @@ enum InputRole {
     TokenTypeIds,
     CachePosition { rank: usize },
     UseCacheBranch { datum: ScalarDatum },
-    Past,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ScalarDatum {
     Bool,
     I32,
@@ -1093,7 +1047,7 @@ enum ScalarDatum {
 
 #[derive(Debug, Clone)]
 struct PastInputSlot {
-    index: usize,
+    name: String,
     layer: usize,
     kind: CacheTensorKind,
     layout: Option<CacheTensorLayout>,
@@ -1103,7 +1057,7 @@ struct PastInputSlot {
 
 #[derive(Debug, Clone)]
 struct PresentOutputSlot {
-    index: usize,
+    name: String,
     layer: usize,
     kind: CacheTensorKind,
 }
@@ -1118,39 +1072,23 @@ struct ModelRunOutputs {
 
 impl ModelRunOutputs {
     fn from_outputs(
-        outputs: TVec<TValue>,
+        outputs: &SessionOutputs<'_>,
         io: &DecoderIoLayout,
         spec: &DecoderSpec,
     ) -> Result<Self> {
-        let mut values = outputs
-            .into_iter()
-            .map(TValue::into_tensor)
-            .collect::<Vec<_>>();
-        let logits_tensor = values
-            .get_mut(io.logits_index)
-            .ok_or_else(|| {
-                TurboQuantError::Internal(format!(
-                    "missing logits tensor at output index {}",
-                    io.logits_index
-                ))
-            })?
-            .clone();
-        let (logits, logits_seq_len, vocab_size) = extract_logits(logits_tensor)?;
+        let logits_value = outputs.get(&io.logits_name).ok_or_else(|| {
+            TurboQuantError::Internal(format!("missing logits output {}", io.logits_name))
+        })?;
+        let (logits, logits_seq_len, vocab_size) = extract_logits(logits_value)?;
 
         let mut keys = vec![None; spec.num_hidden_layers];
         let mut values_by_layer = vec![None; spec.num_hidden_layers];
         for slot in &io.present_outputs {
-            let tensor = values
-                .get_mut(slot.index)
-                .ok_or_else(|| {
-                    TurboQuantError::Internal(format!(
-                        "missing present tensor at output index {}",
-                        slot.index
-                    ))
-                })?
-                .clone();
+            let value = outputs.get(&slot.name).ok_or_else(|| {
+                TurboQuantError::Internal(format!("missing present output {}", slot.name))
+            })?;
             let normalized =
-                normalize_cache_tensor(tensor, spec.num_key_value_heads, spec.head_dim)?;
+                normalize_cache_tensor(value, spec.num_key_value_heads, spec.head_dim)?;
             match slot.kind {
                 CacheTensorKind::Key => keys[slot.layer] = Some(normalized),
                 CacheTensorKind::Value => values_by_layer[slot.layer] = Some(normalized),
@@ -1283,36 +1221,41 @@ fn parse_token_ids(value: &Value) -> Vec<u32> {
     }
 }
 
-fn fact_rank(fact: &TypedFact) -> usize {
-    fact.shape.rank()
+fn tensor_rank(value_type: &ValueType, name: &str) -> Result<usize> {
+    value_type
+        .tensor_shape()
+        .map(|shape| shape.len())
+        .ok_or_else(|| TurboQuantError::UnsupportedModel(format!("{name} input must be a tensor")))
 }
 
-fn scalar_datum(fact: &TypedFact) -> Result<ScalarDatum> {
-    if fact.datum_type == bool::datum_type() {
-        Ok(ScalarDatum::Bool)
-    } else if fact.datum_type == i32::datum_type() {
-        Ok(ScalarDatum::I32)
-    } else if fact.datum_type == i64::datum_type() {
-        Ok(ScalarDatum::I64)
-    } else {
-        Err(TurboQuantError::UnsupportedModel(format!(
-            "unsupported use_cache_branch input type {:?}",
-            fact.datum_type
-        )))
+fn scalar_datum(value_type: &ValueType) -> Result<ScalarDatum> {
+    match value_type.tensor_type() {
+        Some(TensorElementType::Bool) => Ok(ScalarDatum::Bool),
+        Some(TensorElementType::Int32) => Ok(ScalarDatum::I32),
+        Some(TensorElementType::Int64) => Ok(ScalarDatum::I64),
+        Some(other) => Err(TurboQuantError::UnsupportedModel(format!(
+            "unsupported use_cache_branch input type {other}"
+        ))),
+        None => Err(TurboQuantError::UnsupportedModel(
+            "use_cache_branch input must be a tensor".into(),
+        )),
     }
 }
 
-fn infer_cache_layout_from_fact(
-    fact: &TypedFact,
+fn infer_cache_layout_from_value_type(
+    value_type: &ValueType,
     expected_heads: usize,
     head_dim: usize,
 ) -> Option<CacheTensorLayout> {
-    let shape = fact.shape.as_concrete()?;
-    match shape {
-        [1, heads, _, dim] if *heads == expected_heads && *dim == head_dim => {
+    let shape = value_type.tensor_shape()?;
+    let dims: &[i64] = shape;
+    let expected_heads = expected_heads as i64;
+    let head_dim = head_dim as i64;
+    match dims {
+        [_, heads, _, dim] if *heads == expected_heads && *dim == head_dim => {
             Some(CacheTensorLayout::BatchHeadSeq)
         }
-        [1, _, heads, dim] if *heads == expected_heads && *dim == head_dim => {
+        [_, _, heads, dim] if *heads == expected_heads && *dim == head_dim => {
             Some(CacheTensorLayout::BatchSeqHead)
         }
         [heads, _, dim] if *heads == expected_heads && *dim == head_dim => {
@@ -1397,76 +1340,92 @@ fn parse_cache_tensor_kind(name: &str) -> Option<CacheTensorKind> {
     }
 }
 
-fn extract_logits(tensor: Tensor) -> Result<(Vec<f32>, usize, usize)> {
-    if tensor.datum_type() != f32::datum_type() {
-        return Err(TurboQuantError::ModelFormat(format!(
-            "logits tensor must be f32, got {:?}",
-            tensor.datum_type()
-        )));
-    }
-    let array = tensor.into_array::<f32>().map_err(onnx_error)?;
-    let shape = array.shape().to_vec();
-    let (data, offset) = array.into_raw_vec_and_offset();
-    if offset.unwrap_or(0) != 0 {
-        return Err(TurboQuantError::ModelFormat(
-            "logits tensor storage has a non-zero offset".into(),
-        ));
-    }
-    match shape.as_slice() {
-        [1, seq_len, vocab_size] => Ok((data, *seq_len, *vocab_size)),
-        [seq_len, vocab_size] => Ok((data, *seq_len, *vocab_size)),
+fn extract_logits(tensor: &DynValue) -> Result<(Vec<f32>, usize, usize)> {
+    let (shape, data) = tensor.try_extract_tensor::<f32>().map_err(onnx_error)?;
+    let dims: &[i64] = shape;
+    match dims {
+        [1, seq_len, vocab_size] => Ok((
+            data.to_vec(),
+            dim_to_usize(*seq_len, "logits sequence axis")?,
+            dim_to_usize(*vocab_size, "logits vocabulary axis")?,
+        )),
+        [seq_len, vocab_size] => Ok((
+            data.to_vec(),
+            dim_to_usize(*seq_len, "logits sequence axis")?,
+            dim_to_usize(*vocab_size, "logits vocabulary axis")?,
+        )),
         _ => Err(TurboQuantError::ModelFormat(format!(
-            "logits tensor must have shape [1, seq, vocab] or [seq, vocab], got {shape:?}"
+            "logits tensor must have shape [1, seq, vocab] or [seq, vocab], got {dims:?}"
         ))),
     }
 }
 
 fn normalize_cache_tensor(
-    tensor: Tensor,
+    tensor: &DynValue,
     expected_heads: usize,
     head_dim: usize,
 ) -> Result<NormalizedCacheTensor> {
-    if tensor.datum_type() != f32::datum_type() {
-        return Err(TurboQuantError::ModelFormat(format!(
-            "cache tensor must be f32, got {:?}",
-            tensor.datum_type()
-        )));
-    }
-    let array = tensor.into_array::<f32>().map_err(onnx_error)?;
-    let shape = array.shape().to_vec();
-    let (data, offset) = array.into_raw_vec_and_offset();
-    if offset.unwrap_or(0) != 0 {
-        return Err(TurboQuantError::ModelFormat(
-            "cache tensor storage has a non-zero offset".into(),
-        ));
-    }
-    let (layout, seq_len) = match shape.as_slice() {
-        [1, heads, seq_len, dim] if *heads == expected_heads && *dim == head_dim => {
-            (CacheTensorLayout::BatchHeadSeq, *seq_len)
+    let (shape, data) = tensor.try_extract_tensor::<f32>().map_err(onnx_error)?;
+    let dims: &[i64] = shape;
+    let (layout, seq_len) = match dims {
+        [1, heads, seq_len, dim]
+            if dim_to_usize(*heads, "cache heads axis")? == expected_heads
+                && dim_to_usize(*dim, "cache head_dim axis")? == head_dim =>
+        {
+            (
+                CacheTensorLayout::BatchHeadSeq,
+                dim_to_usize(*seq_len, "cache sequence axis")?,
+            )
         }
-        [1, seq_len, heads, dim] if *heads == expected_heads && *dim == head_dim => {
-            (CacheTensorLayout::BatchSeqHead, *seq_len)
+        [1, seq_len, heads, dim]
+            if dim_to_usize(*heads, "cache heads axis")? == expected_heads
+                && dim_to_usize(*dim, "cache head_dim axis")? == head_dim =>
+        {
+            (
+                CacheTensorLayout::BatchSeqHead,
+                dim_to_usize(*seq_len, "cache sequence axis")?,
+            )
         }
-        [heads, seq_len, dim] if *heads == expected_heads && *dim == head_dim => {
-            (CacheTensorLayout::HeadSeq, *seq_len)
+        [heads, seq_len, dim]
+            if dim_to_usize(*heads, "cache heads axis")? == expected_heads
+                && dim_to_usize(*dim, "cache head_dim axis")? == head_dim =>
+        {
+            (
+                CacheTensorLayout::HeadSeq,
+                dim_to_usize(*seq_len, "cache sequence axis")?,
+            )
         }
-        [seq_len, heads, dim] if *heads == expected_heads && *dim == head_dim => {
-            (CacheTensorLayout::SeqHead, *seq_len)
+        [seq_len, heads, dim]
+            if dim_to_usize(*heads, "cache heads axis")? == expected_heads
+                && dim_to_usize(*dim, "cache head_dim axis")? == head_dim =>
+        {
+            (
+                CacheTensorLayout::SeqHead,
+                dim_to_usize(*seq_len, "cache sequence axis")?,
+            )
         }
         _ => {
             return Err(TurboQuantError::ModelFormat(format!(
-                "cache tensor shape {shape:?} does not match expected KV layout with {expected_heads} heads and head_dim {head_dim}"
+                "cache tensor shape {dims:?} does not match expected KV layout with {expected_heads} heads and head_dim {head_dim}"
             )))
         }
     };
 
-    let token_major = cache_data_to_token_major(&data, seq_len, expected_heads, head_dim, layout);
+    let token_major = cache_data_to_token_major(data, seq_len, expected_heads, head_dim, layout);
     Ok(NormalizedCacheTensor {
         token_major,
         seq_len,
         num_heads: expected_heads,
         head_dim,
         source_layout: layout,
+    })
+}
+
+fn dim_to_usize(dim: i64, context: &str) -> Result<usize> {
+    usize::try_from(dim).map_err(|_| {
+        TurboQuantError::ModelFormat(format!(
+            "{context} must be a concrete non-negative dimension, got {dim}"
+        ))
     })
 }
 
@@ -1500,7 +1459,8 @@ fn token_major_to_tensor(
     num_heads: usize,
     head_dim: usize,
     layout: CacheTensorLayout,
-) -> Result<Tensor> {
+) -> Result<Tensor<f32>> {
+    let allocator = Allocator::default();
     let data = match layout {
         CacheTensorLayout::BatchSeqHead | CacheTensorLayout::SeqHead => token_major.to_vec(),
         CacheTensorLayout::BatchHeadSeq | CacheTensorLayout::HeadSeq => {
@@ -1517,16 +1477,34 @@ fn token_major_to_tensor(
 
     match layout {
         CacheTensorLayout::BatchHeadSeq => {
-            Tensor::from_shape(&[1, num_heads, seq_len, head_dim], &data).map_err(onnx_error)
+            if seq_len == 0 {
+                Tensor::new(&allocator, [1_usize, num_heads, seq_len, head_dim]).map_err(onnx_error)
+            } else {
+                Tensor::from_array(([1_usize, num_heads, seq_len, head_dim], data))
+                    .map_err(onnx_error)
+            }
         }
         CacheTensorLayout::BatchSeqHead => {
-            Tensor::from_shape(&[1, seq_len, num_heads, head_dim], &data).map_err(onnx_error)
+            if seq_len == 0 {
+                Tensor::new(&allocator, [1_usize, seq_len, num_heads, head_dim]).map_err(onnx_error)
+            } else {
+                Tensor::from_array(([1_usize, seq_len, num_heads, head_dim], data))
+                    .map_err(onnx_error)
+            }
         }
         CacheTensorLayout::HeadSeq => {
-            Tensor::from_shape(&[num_heads, seq_len, head_dim], &data).map_err(onnx_error)
+            if seq_len == 0 {
+                Tensor::new(&allocator, [num_heads, seq_len, head_dim]).map_err(onnx_error)
+            } else {
+                Tensor::from_array(([num_heads, seq_len, head_dim], data)).map_err(onnx_error)
+            }
         }
         CacheTensorLayout::SeqHead => {
-            Tensor::from_shape(&[seq_len, num_heads, head_dim], &data).map_err(onnx_error)
+            if seq_len == 0 {
+                Tensor::new(&allocator, [seq_len, num_heads, head_dim]).map_err(onnx_error)
+            } else {
+                Tensor::from_array(([seq_len, num_heads, head_dim], data)).map_err(onnx_error)
+            }
         }
     }
 }
@@ -1587,7 +1565,14 @@ fn onnx_error(error: impl std::fmt::Display) -> TurboQuantError {
 
 #[cfg(test)]
 mod tests {
-    use super::DecoderSpec;
+    use super::{
+        infer_cache_layout_from_value_type, scalar_datum, CacheTensorLayout, DecoderSpec,
+        ScalarDatum,
+    };
+    use ort::{
+        tensor::{Shape, SymbolicDimensions, TensorElementType},
+        value::ValueType,
+    };
     use std::fs;
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -1619,6 +1604,29 @@ mod tests {
         assert_eq!(spec.eos_token_ids, vec![50256]);
 
         fs::remove_dir_all(&fixture_dir).expect("fixture cleanup should succeed");
+    }
+
+    #[test]
+    fn infer_cache_layout_accepts_dynamic_batch_shapes() {
+        let value_type = ValueType::Tensor {
+            ty: TensorElementType::Float32,
+            shape: Shape::new([-1, 12, -1, 64]),
+            dimension_symbols: SymbolicDimensions::empty(4),
+        };
+        assert_eq!(
+            infer_cache_layout_from_value_type(&value_type, 12, 64),
+            Some(CacheTensorLayout::BatchHeadSeq)
+        );
+    }
+
+    #[test]
+    fn scalar_datum_accepts_bool_tensor_inputs() {
+        let value_type = ValueType::Tensor {
+            ty: TensorElementType::Bool,
+            shape: Shape::new([]),
+            dimension_symbols: SymbolicDimensions::empty(0),
+        };
+        assert_eq!(scalar_datum(&value_type).unwrap(), ScalarDatum::Bool);
     }
 
     fn temp_fixture_dir(prefix: &str) -> PathBuf {

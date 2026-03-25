@@ -2,7 +2,7 @@
 """
 Run a full end-to-end TurboQuant evaluation on a real ONNX decoder bundle.
 
-This script orchestrates the practical workflow around the existing tract-based
+This script orchestrates the practical workflow around the Rust ONNX Runtime-based
 benchmark path:
 
 1. Export or reuse a lightweight Hugging Face model as an ONNX bundle.

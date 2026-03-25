@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """
 Export a lightweight decoder-only Hugging Face model to an ONNX bundle for TurboQuant's
-tract-based real-model benchmark path.
+ONNX Runtime-based real-model benchmark path.
 
 The script keeps the export focused on CPU-friendly `text-generation-with-past` bundles:
 
-- float32 export by default for tract compatibility
+- float32 export by default for the currently verified CPU path
 - explicit support for past-key-values reuse
 - tokenizer/config files copied into the output directory
 - preset shortcuts for the currently documented lightweight models
@@ -42,6 +42,11 @@ class ModelPreset:
 
 
 PRESETS = {
+    "distilgpt2": ModelPreset(
+        name="distilgpt2",
+        model_id="distilgpt2",
+        description="Tiny GPT-2-family baseline that is practical on CPU",
+    ),
     "smollm2-135m-instruct": ModelPreset(
         name="smollm2-135m-instruct",
         model_id="HuggingFaceTB/SmolLM2-135M-Instruct",
@@ -80,7 +85,7 @@ def parse_args() -> argparse.Namespace:
         "--dtype",
         default="fp32",
         choices=["fp32", "fp16", "bf16"],
-        help="Floating-point export dtype. tract support is currently best with fp32.",
+        help="Floating-point export dtype. fp32 is the verified CPU path today.",
     )
     parser.add_argument(
         "--task",
@@ -181,8 +186,8 @@ def main() -> None:
             "trust_remote_code": trust_remote_code,
             "attn_implementation": args.attn_implementation,
             "notes": [
-                "TurboQuant real-model evaluation currently targets tract on CPU.",
-                "Use fp32 export unless you have validated tract support for another dtype.",
+                "TurboQuant real-model evaluation currently targets ONNX Runtime on CPU.",
+                "Use fp32 export unless you have validated another dtype on your target runtime.",
             ],
         },
     )

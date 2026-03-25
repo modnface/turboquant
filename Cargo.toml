@@ -30,7 +30,7 @@ safetensors = "0.7.0"
 bytemuck = "1.25.0"
 burn = { version = "0.20.1", default-features = false, features = ["wgpu"], optional = true }
 tokenizers = { version = "0.22.2", default-features = false, features = ["onig"] }
-tract-onnx = "0.22.1"
+ort = { version = "=2.0.0-rc.10", default-features = false, features = ["std", "download-binaries", "copy-dylibs"] }
 
 [dev-dependencies]
 approx = "0.5.1"

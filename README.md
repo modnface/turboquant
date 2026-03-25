@@ -31,7 +31,7 @@ Feature flags:
 | `BatchQuantizedMSE` / `BatchQuantizedProd` | Packed batch storage | Validate layout after deserialization |
 | `QuantizedKVCache` / `MultiHeadKVCache` | Quantized KV cache helpers | Keys and values can be reconstructed |
 | `KvTrace` | Trace loader for exported per-head workloads | Rejects invalid query positions |
-| `RealModelRunner` | End-to-end ONNX decoder runner via `tract` | CPU-oriented real-model path |
+| `RealModelRunner` | End-to-end ONNX decoder runner via `ort` / ONNX Runtime | CPU-oriented real-model path |
 
 ## Real-Model Support
 
@@ -42,14 +42,16 @@ The repository now has a true decoder loop for lightweight open-source models:
 - run iterative decoding with explicit `past_key_values`
 - compare exact cache reuse vs quantized cache reuse in the actual decode loop
 
-The real-model execution backend is `tract` on CPU. Burn remains in the repository for optional WGPU batch quantization kernels, but it is not the primary path for full decoder inference because tract is currently the cleaner Rust path for ONNX causal-LM execution with explicit KV-cache I/O.
+The real-model execution backend is ONNX Runtime on CPU via the Rust `ort` binding. Burn remains in the repository for optional WGPU batch quantization kernels, but it is not the primary path for full decoder inference.
 
 ### Supported Lightweight Models
 
-The documented export presets currently target:
+Verified end-to-end on the Rust real-model path today:
 
+- `distilgpt2`
 - `HuggingFaceTB/SmolLM2-135M-Instruct`
-- `Qwen/Qwen2.5-0.5B-Instruct`
+
+The export helper also includes additional presets for experimentation, but only the verified models above should be treated as supported.
 
 Other decoder-only models can work if their exported ONNX bundle exposes:
 
@@ -61,17 +63,19 @@ Other decoder-only models can work if their exported ONNX bundle exposes:
 
 ### Important Honesty Note
 
-The quantized real-model path quantizes the cache in the real decode loop, then reconstructs float tensors before feeding them back into tract for the next step. That means:
+The quantized real-model path quantizes the cache in the real decode loop, then reconstructs float tensors before feeding them back into ONNX Runtime for the next step. That means:
 
 - KV storage metrics reflect the quantized cache representation
 - generation quality reflects quantized-cache reuse
-- tract still performs standard float attention math internally
+- ONNX Runtime still performs standard float attention math internally
 
 This is true end-to-end model execution with quantized cache feedback, but it is not a custom quantized attention kernel inside the ONNX runtime.
 
 ## ONNX Export Workflow
 
 Pinned Python dependencies for the real-model scripts live in [`scripts/requirements-real-model.txt`](scripts/requirements-real-model.txt).
+
+The Rust real-model path also pulls ONNX Runtime CPU binaries through the `ort` crate on first build.
 
 Example setup:
 
@@ -85,19 +89,27 @@ Export a documented lightweight preset:
 
 ```bash
 python3 scripts/export_hf_decoder_onnx.py \
+  --preset distilgpt2 \
+  --output-dir artifacts/distilgpt2-onnx
+```
+
+Or export the verified SmolLM2 preset:
+
+```bash
+python3 scripts/export_hf_decoder_onnx.py \
   --preset smollm2-135m-instruct \
-  --output-dir artifacts/smollm2-135m-onnx
+  --output-dir artifacts/smollm2-135m-instruct-onnx
 ```
 
 Or export an explicit model id:
 
 ```bash
 python3 scripts/export_hf_decoder_onnx.py \
-  --model Qwen/Qwen2.5-0.5B-Instruct \
-  --output-dir artifacts/qwen2.5-0.5b-onnx
+  --model TinyLlama/TinyLlama-1.1B-Chat-v1.0 \
+  --output-dir artifacts/tinyllama-onnx
 ```
 
-The export helper targets `text-generation-with-past` and defaults to `fp32`, which is the current recommended dtype for tract compatibility.
+The export helper targets `text-generation-with-past` and defaults to `fp32`, which is the current verified dtype on the CPU ONNX Runtime path.
 
 ## Benchmark CLI
 
@@ -120,7 +132,7 @@ Real-model exact run:
 ```bash
 cargo run --release --example benchmark -- \
   --workload real-model \
-  --real-model-dir artifacts/smollm2-135m-onnx \
+  --real-model-dir artifacts/distilgpt2-onnx \
   --prompt "Summarize the role of a KV cache in one sentence." \
   --real-eval-mode exact \
   --max-new-tokens 16
@@ -131,7 +143,7 @@ Real-model quantized run:
 ```bash
 cargo run --release --example benchmark -- \
   --workload real-model \
-  --real-model-dir artifacts/smollm2-135m-onnx \
+  --real-model-dir artifacts/distilgpt2-onnx \
   --prompt "Summarize the role of a KV cache in one sentence." \
   --real-eval-mode quantized \
   --bits 4 \
@@ -144,7 +156,7 @@ Real-model side-by-side comparison:
 ```bash
 cargo run --release --example benchmark -- \
   --workload real-model \
-  --real-model-dir artifacts/smollm2-135m-onnx \
+  --real-model-dir artifacts/distilgpt2-onnx \
   --prompt "Summarize the role of a KV cache in one sentence." \
   --real-eval-mode compare \
   --bits 4 \
@@ -162,7 +174,7 @@ For a fuller end-to-end workflow, use the orchestration helper:
 
 ```bash
 python3 scripts/run_real_model_eval.py \
-  --preset smollm2-135m-instruct \
+  --preset distilgpt2 \
   --bits 2 4 8 \
   --strategies prod mse
 ```
@@ -179,7 +191,7 @@ Useful options:
 
 ```bash
 python3 scripts/run_real_model_eval.py \
-  --model-dir artifacts/smollm2-135m-onnx \
+  --model-dir artifacts/distilgpt2-onnx \
   --prompts scripts/prompts/real_model_eval_prompts.jsonl \
   --max-prompts 6 \
   --max-new-tokens 24 \
@@ -241,21 +253,22 @@ cargo audit
 CI-safe:
 
 - `cargo test --all-features`
-  Includes a tiny local ONNX fixture that exercises the real-model tract/tokenizer/KV-cache path without downloading external weights.
+  Includes a tiny local ONNX fixture that exercises the ONNX Runtime/tokenizer/KV-cache path without downloading external weights.
 
 Manual heavier smoke test:
 
 ```bash
-TURBOQUANT_REAL_MODEL_DIR=artifacts/smollm2-135m-onnx \
+TURBOQUANT_REAL_MODEL_DIR=artifacts/real-model-bundles/distilgpt2 \
   cargo test --all-features manual_exported_real_model_smoke_test -- --ignored --nocapture
 ```
 
 ## Limitations
 
-- The real-model backend is CPU-oriented and currently uses `tract`, not Burn.
-- Quantized real-model evaluation reconstructs float past tensors before the next tract step.
+- The real-model backend is CPU-oriented and currently uses ONNX Runtime, not Burn.
+- Quantized real-model evaluation reconstructs float past tensors before the next ONNX Runtime step.
 - The WGPU/Burn path remains experimental and is still primarily a batch-kernel benchmark surface.
 - The crate still assumes unit-norm vectors for the core quantizer APIs; the real-model path handles raw KV tensors by storing norms separately.
+- The verified real-model surface is currently limited to `distilgpt2` and `HuggingFaceTB/SmolLM2-135M-Instruct`.
 - This repository does not provide production serving, observability, or deployment tooling.
 
 ## Contributing
