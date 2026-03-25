@@ -3,6 +3,8 @@
 //! Validates that quantizers can be serialized to JSON and deserialized back,
 //! producing identical quantization results.
 
+use turboquant::batch::BatchStats;
+use turboquant::kv_cache::{KVCacheConfig, QuantStrategy};
 use turboquant::polar::PolarQuant;
 use turboquant::qjl::QJL;
 use turboquant::turboquant_mse::TurboQuantMSE;
@@ -159,4 +161,50 @@ fn test_serde_json_size_reasonable() {
         json_bytes
     );
     assert!(json_bytes > 0, "serialized size is 0");
+}
+
+#[test]
+fn test_kv_cache_config_serde_roundtrip() {
+    let config = KVCacheConfig {
+        dim: 128,
+        key_bits: 4,
+        value_bits: 4,
+        key_strategy: QuantStrategy::Prod,
+        seed: 42,
+        max_tokens: 1024,
+    };
+
+    let json = serde_json::to_string(&config).unwrap();
+    let config2: KVCacheConfig = serde_json::from_str(&json).unwrap();
+
+    assert_eq!(config.dim, config2.dim);
+    assert_eq!(config.key_bits, config2.key_bits);
+    assert_eq!(config.value_bits, config2.value_bits);
+    assert_eq!(config.key_strategy, config2.key_strategy);
+    assert_eq!(config.seed, config2.seed);
+    assert_eq!(config.max_tokens, config2.max_tokens);
+}
+
+#[test]
+fn test_batch_stats_serde_roundtrip() {
+    let stats = BatchStats {
+        count: 100,
+        dim: 64,
+        bit_width: 4,
+        total_bytes: 3200,
+        uncompressed_bytes: 25600,
+        compression_ratio: 8.0,
+        bytes_per_vector: 32.0,
+    };
+
+    let json = serde_json::to_string(&stats).unwrap();
+    let stats2: BatchStats = serde_json::from_str(&json).unwrap();
+
+    assert_eq!(stats.count, stats2.count);
+    assert_eq!(stats.dim, stats2.dim);
+    assert_eq!(stats.bit_width, stats2.bit_width);
+    assert_eq!(stats.total_bytes, stats2.total_bytes);
+    assert_eq!(stats.uncompressed_bytes, stats2.uncompressed_bytes);
+    assert!((stats.compression_ratio - stats2.compression_ratio).abs() < 1e-12);
+    assert!((stats.bytes_per_vector - stats2.bytes_per_vector).abs() < 1e-12);
 }

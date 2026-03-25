@@ -18,7 +18,7 @@ pub enum QuantStrategy {
 }
 
 /// Configuration for a quantized KV cache.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct KVCacheConfig {
     /// Vector dimension (must match model's head dimension).
     pub dim: usize,
@@ -412,7 +412,7 @@ impl QuantizedKVCache {
 }
 
 /// Statistics about a quantized KV cache.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CacheStats {
     /// Number of cached tokens.
     pub num_tokens: usize,
@@ -437,7 +437,7 @@ pub struct CacheStats {
 }
 
 /// Configuration for a multi-head quantized KV cache.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MultiHeadConfig {
     /// Number of attention heads.
     pub num_heads: usize,
@@ -643,7 +643,7 @@ impl MultiHeadKVCache {
 }
 
 /// Aggregate statistics for a multi-head KV cache.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MultiHeadCacheStats {
     /// Number of attention heads.
     pub num_heads: usize,

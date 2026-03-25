@@ -7,7 +7,7 @@ use crate::codebook::Codebook;
 use crate::error::{Result, TurboQuantError};
 
 /// Polar coordinate representation of a vector.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PolarCoords {
     /// The overall norm of the vector.
     pub radius: f64,

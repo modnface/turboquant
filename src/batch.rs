@@ -328,7 +328,7 @@ pub fn batch_ip_error(
 }
 
 /// Summary statistics for a batch quantization.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BatchStats {
     /// Number of vectors.
     pub count: usize,
