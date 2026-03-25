@@ -137,10 +137,10 @@ pub fn sample_beta_marginal(dim: usize, u: f64) -> f64 {
 }
 
 /// Normal inverse CDF (probit function) via rational approximation.
+#[allow(clippy::excessive_precision)]
 pub fn normal_icdf(p: f64) -> f64 {
     // Beasley-Springer-Moro approximation
-    // Allow excessive precision: these are standard rational approximation coefficients.
-    #[allow(clippy::excessive_precision)]
+    // These are standard rational approximation coefficients.
     let a = [
         -3.969683028665376e+01,
         2.209460984245205e+02,

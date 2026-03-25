@@ -1,3 +1,5 @@
+use std::any::Any;
+
 use burn::backend::{wgpu::WgpuDevice, Wgpu};
 use burn::tensor::{Int, Tensor, TensorData};
 
@@ -16,6 +18,30 @@ type QuantizedIndexRows = Vec<Vec<u8>>;
 type ReconstructedRows = Vec<Vec<f64>>;
 type QuantizedWithReconstruction = (QuantizedIndexRows, ReconstructedRows);
 
+fn default_wgpu_device() -> Result<WgpuDevice> {
+    std::panic::catch_unwind(WgpuDevice::default)
+        .map_err(|payload| wgpu_panic_to_error("initializing WGPU device", payload))
+}
+
+fn wgpu_panic_to_error(context: &str, payload: Box<dyn Any + Send>) -> TurboQuantError {
+    let detail = panic_payload_message(payload.as_ref())
+        .unwrap_or_else(|| "unknown panic payload".to_string());
+    let message = if detail.contains("No possible adapter available for backend") {
+        format!("{context}: no WGPU adapter available ({detail})")
+    } else {
+        format!("{context}: {detail}")
+    };
+    TurboQuantError::UnsupportedBackend(message)
+}
+
+fn panic_payload_message(payload: &(dyn Any + Send)) -> Option<String> {
+    payload.downcast_ref::<String>().cloned().or_else(|| {
+        payload
+            .downcast_ref::<&'static str>()
+            .map(|message| (*message).to_string())
+    })
+}
+
 pub struct WgpuMseBatchRunner {
     device: WgpuDevice,
     rotation: FloatTensor<2>,
@@ -29,43 +55,47 @@ pub struct WgpuMseBatchRunner {
 
 impl WgpuMseBatchRunner {
     pub fn new(quantizer: &TurboQuantMSE) -> Result<Self> {
-        Self::with_device(quantizer, WgpuDevice::default())
+        let device = default_wgpu_device()?;
+        Self::with_device(quantizer, device)
     }
 
     pub fn with_device(quantizer: &TurboQuantMSE, device: WgpuDevice) -> Result<Self> {
-        let matrix = quantizer.rotation().matrix();
-        let dim = quantizer.dim;
-        let rotation = tensor_2d(&device, flatten_matrix_rows(matrix), dim, dim);
-        let rotation_t = tensor_2d(&device, flatten_matrix_transpose_rows(matrix), dim, dim);
-        let boundaries = tensor_1d(
-            &device,
-            quantizer
-                .codebook()
-                .boundaries
-                .iter()
-                .map(|value| *value as f32)
-                .collect(),
-        );
-        let centroids = tensor_1d(
-            &device,
-            quantizer
-                .codebook()
-                .centroids
-                .iter()
-                .map(|value| *value as f32)
-                .collect(),
-        );
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let matrix = quantizer.rotation().matrix();
+            let dim = quantizer.dim;
+            let rotation = tensor_2d(&device, flatten_matrix_rows(matrix), dim, dim);
+            let rotation_t = tensor_2d(&device, flatten_matrix_transpose_rows(matrix), dim, dim);
+            let boundaries = tensor_1d(
+                &device,
+                quantizer
+                    .codebook()
+                    .boundaries
+                    .iter()
+                    .map(|value| *value as f32)
+                    .collect(),
+            );
+            let centroids = tensor_1d(
+                &device,
+                quantizer
+                    .codebook()
+                    .centroids
+                    .iter()
+                    .map(|value| *value as f32)
+                    .collect(),
+            );
 
-        Ok(Self {
-            device,
-            rotation,
-            rotation_t,
-            boundaries,
-            centroids,
-            dim,
-            boundary_count: quantizer.codebook().boundaries.len(),
-            level_count: quantizer.codebook().centroids.len(),
-        })
+            Self {
+                device,
+                rotation,
+                rotation_t,
+                boundaries,
+                centroids,
+                dim,
+                boundary_count: quantizer.codebook().boundaries.len(),
+                level_count: quantizer.codebook().centroids.len(),
+            }
+        }))
+        .map_err(|payload| wgpu_panic_to_error("building WGPU batch runner", payload))
     }
 
     pub fn quantize_batch(
@@ -483,6 +513,19 @@ mod tests {
             .collect()
     }
 
+    fn unwrap_wgpu_or_skip<T>(result: crate::error::Result<T>) -> Option<T> {
+        match result {
+            Ok(value) => Some(value),
+            Err(TurboQuantError::UnsupportedBackend(message))
+                if message.contains("no WGPU adapter available") =>
+            {
+                eprintln!("skipping WGPU test: {message}");
+                None
+            }
+            Err(error) => panic!("unexpected WGPU error: {error}"),
+        }
+    }
+
     #[test]
     fn wgpu_mse_roundtrip_matches_cpu() {
         let dim = 32;
@@ -491,11 +534,23 @@ mod tests {
         let query = &random_unit_vectors(dim, 1, 99)[0];
 
         let cpu_batch = batch_quantize_mse(&quantizer, &vectors).unwrap();
-        let gpu_batch = batch_quantize_mse_wgpu(&quantizer, &vectors).unwrap();
+        let gpu_batch = match unwrap_wgpu_or_skip(batch_quantize_mse_wgpu(&quantizer, &vectors)) {
+            Some(batch) => batch,
+            None => return,
+        };
         let cpu_recon = batch_dequantize_mse(&quantizer, &cpu_batch).unwrap();
-        let gpu_recon = batch_dequantize_mse_wgpu(&quantizer, &gpu_batch).unwrap();
+        let gpu_recon = match unwrap_wgpu_or_skip(batch_dequantize_mse_wgpu(&quantizer, &gpu_batch))
+        {
+            Some(batch) => batch,
+            None => return,
+        };
         let cpu_scores = batch_attention_scores_mse(&quantizer, &cpu_batch, query).unwrap();
-        let gpu_scores = batch_attention_scores_mse_wgpu(&quantizer, &gpu_batch, query).unwrap();
+        let gpu_scores = match unwrap_wgpu_or_skip(batch_attention_scores_mse_wgpu(
+            &quantizer, &gpu_batch, query,
+        )) {
+            Some(scores) => scores,
+            None => return,
+        };
 
         assert_eq!(gpu_batch.len(), cpu_batch.len());
         assert_eq!(gpu_recon.len(), cpu_recon.len());
@@ -519,9 +574,17 @@ mod tests {
         let query = &random_unit_vectors(dim, 1, 21)[0];
 
         let cpu_batch = batch_quantize_prod(&quantizer, &vectors).unwrap();
-        let gpu_batch = batch_quantize_prod_wgpu(&quantizer, &vectors).unwrap();
+        let gpu_batch = match unwrap_wgpu_or_skip(batch_quantize_prod_wgpu(&quantizer, &vectors)) {
+            Some(batch) => batch,
+            None => return,
+        };
         let cpu_scores = batch_estimate_inner_products(&quantizer, &cpu_batch, query).unwrap();
-        let gpu_scores = batch_estimate_inner_products_wgpu(&quantizer, &gpu_batch, query).unwrap();
+        let gpu_scores = match unwrap_wgpu_or_skip(batch_estimate_inner_products_wgpu(
+            &quantizer, &gpu_batch, query,
+        )) {
+            Some(scores) => scores,
+            None => return,
+        };
 
         assert_eq!(gpu_batch.len(), cpu_batch.len());
         assert_eq!(gpu_scores.len(), cpu_scores.len());
@@ -537,12 +600,31 @@ mod tests {
         let quantizer = TurboQuantProd::new(dim, 4, 7).unwrap();
         let vectors = random_unit_vectors(dim, 2, 3);
         let query = &random_unit_vectors(dim, 1, 21)[0];
-        let mut batch = batch_quantize_prod_wgpu(&quantizer, &vectors).unwrap();
+        let mut batch = match unwrap_wgpu_or_skip(batch_quantize_prod_wgpu(&quantizer, &vectors)) {
+            Some(batch) => batch,
+            None => return,
+        };
         batch.packed_qjl_signs[0].pop();
 
         assert!(matches!(
             batch_estimate_inner_products_wgpu(&quantizer, &batch, query),
             Err(TurboQuantError::LengthMismatch { .. })
+        ));
+    }
+
+    #[test]
+    fn wgpu_adapter_panics_map_to_typed_backend_errors() {
+        let error = super::wgpu_panic_to_error(
+            "initializing WGPU device",
+            Box::new(String::from(
+                "No possible adapter available for backend. Falling back to first available.",
+            )),
+        );
+
+        assert!(matches!(
+            error,
+            TurboQuantError::UnsupportedBackend(message)
+                if message.contains("no WGPU adapter available")
         ));
     }
 }

@@ -15,7 +15,7 @@ Current status as of 2026-03-25: alpha. Suitable for local research, benchmarkin
 turboquant = "0.1.1"
 ```
 
-Rust `1.87.0+` is required.
+Rust `1.87.0+` is required for the default CPU path. The experimental `gpu` feature depends on the Burn/WGPU stack and may require a newer stable Rust toolchain.
 
 Feature flags:
 
