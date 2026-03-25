@@ -62,6 +62,24 @@ impl BatchQuantizedMSE {
     pub fn unpack_indices(&self, index: usize) -> Option<Vec<u8>> {
         self.packed_indices.get(index).map(|p| p.unpack())
     }
+
+    /// Append another batch to this one. Both must have the same dim and bit_width.
+    pub fn extend(&mut self, other: &BatchQuantizedMSE) -> Result<()> {
+        if self.dim != other.dim {
+            return Err(TurboQuantError::DimensionMismatch {
+                expected: self.dim,
+                got: other.dim,
+            });
+        }
+        self.packed_indices.extend_from_slice(&other.packed_indices);
+        Ok(())
+    }
+
+    /// Remove the first `n` vectors from the batch (for sliding window eviction).
+    pub fn drain_front(&mut self, n: usize) {
+        let n = n.min(self.packed_indices.len());
+        self.packed_indices.drain(..n);
+    }
 }
 
 /// A batch of Prod-quantized vectors with bit-packed storage.
@@ -109,6 +127,30 @@ impl BatchQuantizedProd {
             return 0.0;
         }
         uncompressed as f64 / total as f64
+    }
+
+    /// Append another batch to this one. Both must have the same dim and bit_width.
+    pub fn extend(&mut self, other: &BatchQuantizedProd) -> Result<()> {
+        if self.dim != other.dim {
+            return Err(TurboQuantError::DimensionMismatch {
+                expected: self.dim,
+                got: other.dim,
+            });
+        }
+        self.packed_mse_indices
+            .extend_from_slice(&other.packed_mse_indices);
+        self.packed_qjl_signs
+            .extend_from_slice(&other.packed_qjl_signs);
+        self.residual_norms.extend_from_slice(&other.residual_norms);
+        Ok(())
+    }
+
+    /// Remove the first `n` vectors from the batch (for sliding window eviction).
+    pub fn drain_front(&mut self, n: usize) {
+        let n = n.min(self.packed_mse_indices.len());
+        self.packed_mse_indices.drain(..n);
+        self.packed_qjl_signs.drain(..n);
+        self.residual_norms.drain(..n);
     }
 }
 

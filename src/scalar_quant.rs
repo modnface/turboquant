@@ -1,8 +1,11 @@
+use serde::{Deserialize, Serialize};
+
 use crate::codebook::Codebook;
 use crate::error::{Result, TurboQuantError};
 
 /// A scalar quantizer backed by a Lloyd-Max codebook optimized for the
 /// coordinate distribution of unit-sphere vectors.
+#[derive(Serialize, Deserialize)]
 pub struct ScalarQuantizer {
     pub codebook: Codebook,
 }

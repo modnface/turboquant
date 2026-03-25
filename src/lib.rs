@@ -49,7 +49,10 @@ pub use batch::{
 pub use bitpack::BitPackedVector;
 pub use codebook::Codebook;
 pub use error::{Result, TurboQuantError};
-pub use kv_cache::{KVCacheConfig, QuantStrategy, QuantizedKVCache};
+pub use kv_cache::{
+    KVCacheConfig, MultiHeadCacheStats, MultiHeadConfig, MultiHeadKVCache, QuantStrategy,
+    QuantizedKVCache,
+};
 pub use polar::{PolarQuant, PolarQuantized};
 pub use qjl::{QJLQuantized, QJL};
 pub use rotation::RandomRotation;

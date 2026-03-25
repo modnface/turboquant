@@ -58,6 +58,7 @@ impl PolarQuantized {
 ///   Level ℓ: Pair adjacent radii from level ℓ-1 → new radii + angles
 ///   ...
 ///   Final: one overall radius + (d-1) angles across all levels
+#[derive(Serialize, Deserialize)]
 pub struct PolarQuant {
     /// Random preconditioner S ∈ ℝ^{d×d} (Hadamard-like random signs).
     preconditioner: DMatrix<f64>,

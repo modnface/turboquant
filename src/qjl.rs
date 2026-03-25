@@ -42,6 +42,7 @@ impl QJLQuantized {
 ///
 /// This provides a 1-bit-per-coordinate sketch that is optimal for
 /// inner product estimation on the unit sphere.
+#[derive(Serialize, Deserialize)]
 pub struct QJL {
     /// The d×d Gaussian projection matrix S.
     projection: DMatrix<f64>,

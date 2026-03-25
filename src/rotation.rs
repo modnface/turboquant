@@ -1,6 +1,7 @@
 use nalgebra::{DMatrix, DVector};
 use rand::SeedableRng;
 use rand_distr::{Distribution, Normal};
+use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, TurboQuantError};
 
@@ -8,6 +9,7 @@ use crate::error::{Result, TurboQuantError};
 /// of a random Gaussian matrix. Rotation preserves norms and is the key
 /// step in TurboQuant to decorrelate and uniformly distribute coordinates
 /// before scalar quantization.
+#[derive(Serialize, Deserialize)]
 pub struct RandomRotation {
     /// The d×d orthogonal matrix Π (stored column-major via nalgebra).
     matrix: DMatrix<f64>,
