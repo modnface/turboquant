@@ -31,3 +31,7 @@ path = "examples/basic_quantize.rs"
 [[example]]
 name = "kv_cache"
 path = "examples/kv_cache.rs"
+
+[[example]]
+name = "benchmark"
+path = "examples/benchmark.rs"

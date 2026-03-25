@@ -122,10 +122,6 @@ pub struct QuantizedKVCache {
     values: Option<BatchQuantizedMSE>,
     /// Number of tokens stored.
     num_tokens: usize,
-    /// All raw key vectors (needed for re-quantization on append).
-    raw_keys: Vec<Vec<f64>>,
-    /// All raw value vectors (needed for re-quantization on append).
-    raw_values: Vec<Vec<f64>>,
 }
 
 impl QuantizedKVCache {
@@ -159,15 +155,14 @@ impl QuantizedKVCache {
             keys: None,
             values: None,
             num_tokens: 0,
-            raw_keys: Vec::new(),
-            raw_values: Vec::new(),
         })
     }
 
     /// Append new key-value pairs to the cache.
     ///
     /// Each call adds `keys.len()` new tokens. Keys and values must have
-    /// the same length and matching dimension.
+    /// the same length and matching dimension. Only the new vectors are
+    /// quantized — previously cached data is not re-processed (O(new), not O(total)).
     pub fn append(&mut self, keys: &[Vec<f64>], values: &[Vec<f64>]) -> Result<()> {
         if keys.len() != values.len() {
             return Err(TurboQuantError::DimensionMismatch {
@@ -175,35 +170,38 @@ impl QuantizedKVCache {
                 got: values.len(),
             });
         }
+        if keys.is_empty() {
+            return Ok(());
+        }
 
-        // Accumulate raw vectors
-        self.raw_keys.extend_from_slice(keys);
-        self.raw_values.extend_from_slice(values);
         self.num_tokens += keys.len();
 
-        // Re-quantize all vectors (batch quantization is fast)
-        self.requantize_all()
-    }
-
-    /// Re-quantize all accumulated vectors.
-    fn requantize_all(&mut self) -> Result<()> {
-        // Quantize keys
+        // Quantize only the new keys and extend the existing batch
         match self.config.key_strategy {
             QuantStrategy::MSE => {
                 let kq = self.key_quantizer_mse.as_ref().unwrap();
-                let batch = batch_quantize_mse(kq, &self.raw_keys)?;
-                self.keys = Some(QuantizedKeys::MSE(batch));
+                let new_batch = batch_quantize_mse(kq, keys)?;
+                match &mut self.keys {
+                    Some(QuantizedKeys::MSE(existing)) => existing.extend(&new_batch)?,
+                    _ => self.keys = Some(QuantizedKeys::MSE(new_batch)),
+                }
             }
             QuantStrategy::Prod => {
                 let kq = self.key_quantizer_prod.as_ref().unwrap();
-                let batch = batch_quantize_prod(kq, &self.raw_keys)?;
-                self.keys = Some(QuantizedKeys::Prod(batch));
+                let new_batch = batch_quantize_prod(kq, keys)?;
+                match &mut self.keys {
+                    Some(QuantizedKeys::Prod(existing)) => existing.extend(&new_batch)?,
+                    _ => self.keys = Some(QuantizedKeys::Prod(new_batch)),
+                }
             }
         }
 
-        // Quantize values (always MSE)
-        let vbatch = batch_quantize_mse(&self.value_quantizer, &self.raw_values)?;
-        self.values = Some(vbatch);
+        // Quantize only the new values and extend
+        let new_vbatch = batch_quantize_mse(&self.value_quantizer, values)?;
+        match &mut self.values {
+            Some(existing) => existing.extend(&new_vbatch)?,
+            None => self.values = Some(new_vbatch),
+        }
 
         Ok(())
     }
@@ -337,8 +335,6 @@ impl QuantizedKVCache {
     pub fn clear(&mut self) {
         self.keys = None;
         self.values = None;
-        self.raw_keys.clear();
-        self.raw_values.clear();
         self.num_tokens = 0;
     }
 }
@@ -366,6 +362,230 @@ pub struct CacheStats {
     pub uncompressed_bytes: usize,
     /// Compression ratio.
     pub compression_ratio: f64,
+}
+
+/// Configuration for a multi-head quantized KV cache.
+#[derive(Debug, Clone)]
+pub struct MultiHeadConfig {
+    /// Number of attention heads.
+    pub num_heads: usize,
+    /// Per-head configuration.
+    pub head_config: KVCacheConfig,
+}
+
+impl MultiHeadConfig {
+    /// Create a multi-head config.
+    ///
+    /// Each head gets a unique seed derived from `head_config.seed + head_index`.
+    pub fn new(num_heads: usize, head_config: KVCacheConfig) -> Self {
+        Self {
+            num_heads,
+            head_config,
+        }
+    }
+}
+
+/// Multi-head quantized KV cache for a single transformer layer.
+///
+/// Manages `num_heads` independent `QuantizedKVCache` instances, one per
+/// attention head. Supports the standard multi-head attention pattern:
+///
+/// 1. Append key-value pairs per head
+/// 2. Compute attention scores per head
+/// 3. Compute attention output per head
+///
+/// # Example
+///
+/// ```rust,no_run
+/// use turboquant::kv_cache::{KVCacheConfig, MultiHeadConfig, MultiHeadKVCache, QuantStrategy};
+/// use turboquant::utils::normalize;
+///
+/// let config = MultiHeadConfig::new(
+///     8,
+///     KVCacheConfig::new(64).with_key_bits(4).with_key_strategy(QuantStrategy::MSE),
+/// );
+/// let mut cache = MultiHeadKVCache::new(config).unwrap();
+///
+/// // Append tokens across all heads
+/// let keys: Vec<Vec<Vec<f64>>> = (0..8)
+///     .map(|_| vec![normalize(&vec![1.0; 64]).unwrap()])
+///     .collect();
+/// let values: Vec<Vec<Vec<f64>>> = (0..8)
+///     .map(|_| vec![normalize(&vec![1.0; 64]).unwrap()])
+///     .collect();
+/// cache.append_all(&keys, &values).unwrap();
+/// ```
+pub struct MultiHeadKVCache {
+    heads: Vec<QuantizedKVCache>,
+    config: MultiHeadConfig,
+}
+
+impl MultiHeadKVCache {
+    /// Create a new multi-head KV cache.
+    ///
+    /// Each head gets its own quantizer with a distinct seed for independent
+    /// random rotations (avoids correlated quantization errors across heads).
+    pub fn new(config: MultiHeadConfig) -> Result<Self> {
+        if config.num_heads == 0 {
+            return Err(TurboQuantError::InvalidDimension(0));
+        }
+
+        let mut heads = Vec::with_capacity(config.num_heads);
+        for h in 0..config.num_heads {
+            let mut hc = config.head_config.clone();
+            hc.seed = config.head_config.seed.wrapping_add(h as u64 * 1000);
+            heads.push(QuantizedKVCache::new(hc)?);
+        }
+
+        Ok(Self { heads, config })
+    }
+
+    /// Append key-value pairs to all heads at once.
+    ///
+    /// `keys[h]` and `values[h]` are the new key/value vectors for head `h`.
+    /// All heads must receive the same number of new tokens.
+    pub fn append_all(&mut self, keys: &[Vec<Vec<f64>>], values: &[Vec<Vec<f64>>]) -> Result<()> {
+        if keys.len() != self.config.num_heads || values.len() != self.config.num_heads {
+            return Err(TurboQuantError::DimensionMismatch {
+                expected: self.config.num_heads,
+                got: keys.len(),
+            });
+        }
+
+        for (h, head) in self.heads.iter_mut().enumerate() {
+            head.append(&keys[h], &values[h])?;
+        }
+        Ok(())
+    }
+
+    /// Compute attention scores for all heads.
+    ///
+    /// `queries[h]` is the query vector for head `h`.
+    /// Returns `scores[h]` = attention scores for head `h`.
+    pub fn attention_scores_all(&self, queries: &[Vec<f64>]) -> Result<Vec<Vec<f64>>> {
+        if queries.len() != self.config.num_heads {
+            return Err(TurboQuantError::DimensionMismatch {
+                expected: self.config.num_heads,
+                got: queries.len(),
+            });
+        }
+
+        let mut all_scores = Vec::with_capacity(self.config.num_heads);
+        for (h, head) in self.heads.iter().enumerate() {
+            all_scores.push(head.attention_scores(&queries[h])?);
+        }
+        Ok(all_scores)
+    }
+
+    /// Compute attention output for all heads.
+    ///
+    /// `queries[h]` is the query for head `h`.
+    /// Returns `outputs[h]` = attention-weighted value vector for head `h`.
+    pub fn attention_output_all(
+        &self,
+        queries: &[Vec<f64>],
+        temperature: f64,
+    ) -> Result<Vec<Vec<f64>>> {
+        if queries.len() != self.config.num_heads {
+            return Err(TurboQuantError::DimensionMismatch {
+                expected: self.config.num_heads,
+                got: queries.len(),
+            });
+        }
+
+        let mut all_outputs = Vec::with_capacity(self.config.num_heads);
+        for (h, head) in self.heads.iter().enumerate() {
+            all_outputs.push(head.attention_output(&queries[h], temperature)?);
+        }
+        Ok(all_outputs)
+    }
+
+    /// Concatenate attention outputs from all heads.
+    ///
+    /// Returns a single vector of dimension `num_heads * head_dim`.
+    /// This is the standard multi-head attention concatenation step.
+    pub fn concat_outputs(&self, outputs: &[Vec<f64>]) -> Result<Vec<f64>> {
+        if outputs.len() != self.config.num_heads {
+            return Err(TurboQuantError::DimensionMismatch {
+                expected: self.config.num_heads,
+                got: outputs.len(),
+            });
+        }
+
+        let total_dim = self.config.num_heads * self.config.head_config.dim;
+        let mut concatenated = Vec::with_capacity(total_dim);
+        for output in outputs {
+            concatenated.extend_from_slice(output);
+        }
+        Ok(concatenated)
+    }
+
+    /// Number of attention heads.
+    pub fn num_heads(&self) -> usize {
+        self.config.num_heads
+    }
+
+    /// Per-head dimension.
+    pub fn head_dim(&self) -> usize {
+        self.config.head_config.dim
+    }
+
+    /// Number of tokens stored (same across all heads).
+    pub fn num_tokens(&self) -> usize {
+        self.heads.first().map_or(0, |h| h.num_tokens())
+    }
+
+    /// Get a reference to a specific head's cache.
+    pub fn head(&self, index: usize) -> Option<&QuantizedKVCache> {
+        self.heads.get(index)
+    }
+
+    /// Get aggregate stats across all heads.
+    pub fn stats(&self) -> MultiHeadCacheStats {
+        let head_stats: Vec<CacheStats> = self.heads.iter().map(|h| h.stats()).collect();
+        let total_bytes: usize = head_stats.iter().map(|s| s.total_bytes).sum();
+        let uncompressed: usize = head_stats.iter().map(|s| s.uncompressed_bytes).sum();
+
+        MultiHeadCacheStats {
+            num_heads: self.config.num_heads,
+            num_tokens: self.num_tokens(),
+            head_dim: self.config.head_config.dim,
+            total_bytes,
+            uncompressed_bytes: uncompressed,
+            compression_ratio: if total_bytes > 0 {
+                uncompressed as f64 / total_bytes as f64
+            } else {
+                0.0
+            },
+            head_stats,
+        }
+    }
+
+    /// Clear all heads.
+    pub fn clear(&mut self) {
+        for head in &mut self.heads {
+            head.clear();
+        }
+    }
+}
+
+/// Aggregate statistics for a multi-head KV cache.
+#[derive(Debug, Clone)]
+pub struct MultiHeadCacheStats {
+    /// Number of attention heads.
+    pub num_heads: usize,
+    /// Number of cached tokens.
+    pub num_tokens: usize,
+    /// Per-head dimension.
+    pub head_dim: usize,
+    /// Total storage across all heads in bytes.
+    pub total_bytes: usize,
+    /// Uncompressed size across all heads.
+    pub uncompressed_bytes: usize,
+    /// Overall compression ratio.
+    pub compression_ratio: f64,
+    /// Per-head stats.
+    pub head_stats: Vec<CacheStats>,
 }
 
 #[cfg(test)]
@@ -571,6 +791,266 @@ mod tests {
                 .sum::<f64>()
                 / 64.0;
             assert!(mse < 0.1, "Value reconstruction MSE {} too large", mse);
+        }
+    }
+
+    #[test]
+    fn test_kv_cache_incremental_scores_match() {
+        // Verify that incremental append produces the same attention scores
+        // as a single bulk append.
+        let dim = 64;
+        let config = KVCacheConfig::new(dim)
+            .with_key_bits(4)
+            .with_value_bits(4)
+            .with_key_strategy(QuantStrategy::MSE)
+            .with_seed(42);
+
+        let keys1 = random_unit_vectors(dim, 4, 1);
+        let vals1 = random_unit_vectors(dim, 4, 2);
+        let keys2 = random_unit_vectors(dim, 3, 3);
+        let vals2 = random_unit_vectors(dim, 3, 4);
+
+        // Bulk: one big append
+        let mut bulk = QuantizedKVCache::new(config.clone()).unwrap();
+        let mut all_keys = keys1.clone();
+        all_keys.extend_from_slice(&keys2);
+        let mut all_vals = vals1.clone();
+        all_vals.extend_from_slice(&vals2);
+        bulk.append(&all_keys, &all_vals).unwrap();
+
+        // Incremental: two appends
+        let mut incr = QuantizedKVCache::new(config).unwrap();
+        incr.append(&keys1, &vals1).unwrap();
+        incr.append(&keys2, &vals2).unwrap();
+
+        let query = &random_unit_vectors(dim, 1, 99)[0];
+        let bulk_scores = bulk.attention_scores(query).unwrap();
+        let incr_scores = incr.attention_scores(query).unwrap();
+
+        assert_eq!(bulk_scores.len(), incr_scores.len());
+        for (b, i) in bulk_scores.iter().zip(incr_scores.iter()) {
+            assert!(
+                (b - i).abs() < 1e-10,
+                "bulk={}, incr={}, diff={}",
+                b,
+                i,
+                (b - i).abs()
+            );
+        }
+    }
+
+    #[test]
+    fn test_kv_cache_append_empty() {
+        let config = KVCacheConfig::new(64).with_key_strategy(QuantStrategy::MSE);
+        let mut cache = QuantizedKVCache::new(config).unwrap();
+
+        // Appending empty should be a no-op
+        cache.append(&[], &[]).unwrap();
+        assert_eq!(cache.num_tokens(), 0);
+
+        let keys = random_unit_vectors(64, 2, 1);
+        let vals = random_unit_vectors(64, 2, 2);
+        cache.append(&keys, &vals).unwrap();
+        assert_eq!(cache.num_tokens(), 2);
+
+        // Another empty append after data
+        cache.append(&[], &[]).unwrap();
+        assert_eq!(cache.num_tokens(), 2);
+    }
+
+    // -- Multi-head tests --
+
+    #[test]
+    fn test_multi_head_basic() {
+        let config = MultiHeadConfig::new(
+            4,
+            KVCacheConfig::new(32)
+                .with_key_bits(4)
+                .with_value_bits(4)
+                .with_key_strategy(QuantStrategy::MSE),
+        );
+        let mut cache = MultiHeadKVCache::new(config).unwrap();
+        assert_eq!(cache.num_heads(), 4);
+        assert_eq!(cache.head_dim(), 32);
+        assert_eq!(cache.num_tokens(), 0);
+
+        // Generate per-head keys and values (6 tokens)
+        let keys: Vec<Vec<Vec<f64>>> = (0..4)
+            .map(|h| random_unit_vectors(32, 6, 100 + h as u64))
+            .collect();
+        let values: Vec<Vec<Vec<f64>>> = (0..4)
+            .map(|h| random_unit_vectors(32, 6, 200 + h as u64))
+            .collect();
+
+        cache.append_all(&keys, &values).unwrap();
+        assert_eq!(cache.num_tokens(), 6);
+
+        // Compute attention scores per head
+        let queries: Vec<Vec<f64>> = (0..4)
+            .map(|h| {
+                random_unit_vectors(32, 1, 300 + h as u64)
+                    .into_iter()
+                    .next()
+                    .unwrap()
+            })
+            .collect();
+        let scores = cache.attention_scores_all(&queries).unwrap();
+        assert_eq!(scores.len(), 4);
+        for head_scores in &scores {
+            assert_eq!(head_scores.len(), 6);
+        }
+    }
+
+    #[test]
+    fn test_multi_head_attention_output() {
+        let config = MultiHeadConfig::new(
+            2,
+            KVCacheConfig::new(32)
+                .with_key_bits(4)
+                .with_value_bits(4)
+                .with_key_strategy(QuantStrategy::MSE),
+        );
+        let mut cache = MultiHeadKVCache::new(config).unwrap();
+
+        let keys: Vec<Vec<Vec<f64>>> = (0..2)
+            .map(|h| random_unit_vectors(32, 4, 10 + h as u64))
+            .collect();
+        let values: Vec<Vec<Vec<f64>>> = (0..2)
+            .map(|h| random_unit_vectors(32, 4, 20 + h as u64))
+            .collect();
+        cache.append_all(&keys, &values).unwrap();
+
+        let queries: Vec<Vec<f64>> = (0..2)
+            .map(|h| {
+                random_unit_vectors(32, 1, 30 + h as u64)
+                    .into_iter()
+                    .next()
+                    .unwrap()
+            })
+            .collect();
+        let outputs = cache.attention_output_all(&queries, 0.0).unwrap();
+        assert_eq!(outputs.len(), 2);
+        for output in &outputs {
+            assert_eq!(output.len(), 32);
+            for &v in output {
+                assert!(v.is_finite());
+            }
+        }
+
+        // Test concatenation
+        let concat = cache.concat_outputs(&outputs).unwrap();
+        assert_eq!(concat.len(), 64); // 2 heads * 32 dim
+    }
+
+    #[test]
+    fn test_multi_head_stats() {
+        let config = MultiHeadConfig::new(
+            4,
+            KVCacheConfig::new(64)
+                .with_key_bits(4)
+                .with_value_bits(4)
+                .with_key_strategy(QuantStrategy::MSE),
+        );
+        let mut cache = MultiHeadKVCache::new(config).unwrap();
+
+        let keys: Vec<Vec<Vec<f64>>> = (0..4)
+            .map(|h| random_unit_vectors(64, 8, h as u64))
+            .collect();
+        let values: Vec<Vec<Vec<f64>>> = (0..4)
+            .map(|h| random_unit_vectors(64, 8, 100 + h as u64))
+            .collect();
+        cache.append_all(&keys, &values).unwrap();
+
+        let stats = cache.stats();
+        assert_eq!(stats.num_heads, 4);
+        assert_eq!(stats.num_tokens, 8);
+        assert_eq!(stats.head_dim, 64);
+        assert!(stats.compression_ratio > 1.0);
+        assert_eq!(stats.head_stats.len(), 4);
+    }
+
+    #[test]
+    fn test_multi_head_incremental_append() {
+        let config = MultiHeadConfig::new(
+            2,
+            KVCacheConfig::new(32)
+                .with_key_bits(4)
+                .with_key_strategy(QuantStrategy::MSE),
+        );
+        let mut cache = MultiHeadKVCache::new(config).unwrap();
+
+        // First append
+        let keys1: Vec<Vec<Vec<f64>>> = (0..2)
+            .map(|h| random_unit_vectors(32, 3, h as u64))
+            .collect();
+        let vals1: Vec<Vec<Vec<f64>>> = (0..2)
+            .map(|h| random_unit_vectors(32, 3, 50 + h as u64))
+            .collect();
+        cache.append_all(&keys1, &vals1).unwrap();
+        assert_eq!(cache.num_tokens(), 3);
+
+        // Second append
+        let keys2: Vec<Vec<Vec<f64>>> = (0..2)
+            .map(|h| random_unit_vectors(32, 5, 100 + h as u64))
+            .collect();
+        let vals2: Vec<Vec<Vec<f64>>> = (0..2)
+            .map(|h| random_unit_vectors(32, 5, 150 + h as u64))
+            .collect();
+        cache.append_all(&keys2, &vals2).unwrap();
+        assert_eq!(cache.num_tokens(), 8);
+    }
+
+    #[test]
+    fn test_multi_head_clear() {
+        let config = MultiHeadConfig::new(
+            2,
+            KVCacheConfig::new(32).with_key_strategy(QuantStrategy::MSE),
+        );
+        let mut cache = MultiHeadKVCache::new(config).unwrap();
+
+        let keys: Vec<Vec<Vec<f64>>> = (0..2)
+            .map(|h| random_unit_vectors(32, 4, h as u64))
+            .collect();
+        let values: Vec<Vec<Vec<f64>>> = (0..2)
+            .map(|h| random_unit_vectors(32, 4, 10 + h as u64))
+            .collect();
+        cache.append_all(&keys, &values).unwrap();
+        assert_eq!(cache.num_tokens(), 4);
+
+        cache.clear();
+        assert_eq!(cache.num_tokens(), 0);
+    }
+
+    #[test]
+    fn test_multi_head_prod_strategy() {
+        let config = MultiHeadConfig::new(
+            2,
+            KVCacheConfig::new(64)
+                .with_key_bits(3)
+                .with_key_strategy(QuantStrategy::Prod),
+        );
+        let mut cache = MultiHeadKVCache::new(config).unwrap();
+
+        let keys: Vec<Vec<Vec<f64>>> = (0..2)
+            .map(|h| random_unit_vectors(64, 4, h as u64))
+            .collect();
+        let values: Vec<Vec<Vec<f64>>> = (0..2)
+            .map(|h| random_unit_vectors(64, 4, 10 + h as u64))
+            .collect();
+        cache.append_all(&keys, &values).unwrap();
+
+        let queries: Vec<Vec<f64>> = (0..2)
+            .map(|h| {
+                random_unit_vectors(64, 1, 20 + h as u64)
+                    .into_iter()
+                    .next()
+                    .unwrap()
+            })
+            .collect();
+        let scores = cache.attention_scores_all(&queries).unwrap();
+        assert_eq!(scores.len(), 2);
+        for head_scores in &scores {
+            assert_eq!(head_scores.len(), 4);
         }
     }
 }
