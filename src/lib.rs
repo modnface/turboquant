@@ -29,8 +29,11 @@
 //! println!("Compression ratio: {:.1}x", q.compression_ratio());
 //! ```
 
+pub mod batch;
+pub mod bitpack;
 pub mod codebook;
 pub mod error;
+pub mod kv_cache;
 pub mod polar;
 pub mod qjl;
 pub mod rotation;
@@ -40,8 +43,13 @@ pub mod turboquant_prod;
 pub mod utils;
 
 // Convenient re-exports for the most common types
+pub use batch::{
+    batch_quantize_mse, batch_quantize_prod, BatchQuantizedMSE, BatchQuantizedProd, BatchStats,
+};
+pub use bitpack::BitPackedVector;
 pub use codebook::Codebook;
 pub use error::{Result, TurboQuantError};
+pub use kv_cache::{KVCacheConfig, QuantStrategy, QuantizedKVCache};
 pub use polar::{PolarQuant, PolarQuantized};
 pub use qjl::{QJLQuantized, QJL};
 pub use rotation::RandomRotation;
