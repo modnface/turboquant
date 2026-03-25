@@ -8,7 +8,7 @@ pub fn norm(x: &[f64]) -> f64 {
 /// Normalize vector to unit sphere. Returns error if zero vector or NaN norm.
 pub fn normalize(x: &[f64]) -> Result<Vec<f64>> {
     let n = norm(x);
-    if n.is_nan() || n < 1e-12 {
+    if n.is_nan() || n.is_infinite() || n < 1e-12 {
         return Err(TurboQuantError::ZeroVector(n));
     }
     Ok(x.iter().map(|v| v / n).collect())
@@ -384,18 +384,19 @@ mod tests {
     #[test]
     fn test_normalize_infinity_input() {
         let x = vec![f64::INFINITY, 1.0, 2.0];
-        // Infinity norm → NaN after division, should error
         let result = normalize(&x);
-        // norm([inf, 1, 2]) = inf, inf >= 1e-12, but inf/inf = NaN
-        // Actually norm is inf which is valid, but the result would contain NaN.
-        // Our NaN check catches this at the norm level only if norm is NaN.
-        // inf is not NaN and not < 1e-12, so this passes through.
-        // This is acceptable: infinity input is programmer error.
-        if let Ok(n) = result {
-            // At least one coordinate should be NaN or 0
-            let has_nan_or_zero = n.iter().any(|&v| v.is_nan() || v == 0.0);
-            assert!(has_nan_or_zero || (norm(&n) - 1.0).abs() < 1e-10);
-        }
+        assert!(result.is_err(), "normalize should reject infinite input");
+        assert!(
+            matches!(result, Err(TurboQuantError::ZeroVector(_))),
+            "Expected ZeroVector error for infinite input"
+        );
+    }
+
+    #[test]
+    fn test_normalize_neg_infinity_input() {
+        let x = vec![1.0, f64::NEG_INFINITY, 2.0];
+        let result = normalize(&x);
+        assert!(result.is_err(), "normalize should reject -inf input");
     }
 
     #[test]
