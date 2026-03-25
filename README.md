@@ -156,6 +156,40 @@ cargo run --release --example benchmark -- \
 
 The CLI reports `source` explicitly as `synthetic`, `trace`, or `real-model` to avoid confusing model-shaped workloads with true decoder runs.
 
+## One-Command Real-Model Eval
+
+For a fuller end-to-end workflow, use the orchestration helper:
+
+```bash
+python3 scripts/run_real_model_eval.py \
+  --preset smollm2-135m-instruct \
+  --bits 2 4 8 \
+  --strategies prod mse
+```
+
+What it does:
+
+- exports or reuses a real ONNX decoder bundle
+- builds the Rust benchmark example once
+- runs an exact baseline
+- runs multiple exact-vs-quantized compare benchmarks
+- writes raw JSON plus a markdown summary report under `artifacts/real-model-evals/`
+
+Useful options:
+
+```bash
+python3 scripts/run_real_model_eval.py \
+  --model-dir artifacts/smollm2-135m-onnx \
+  --prompts scripts/prompts/real_model_eval_prompts.jsonl \
+  --max-prompts 6 \
+  --max-new-tokens 24 \
+  --top-k 5 \
+  --bits 4 8 \
+  --strategies prod
+```
+
+The default prompt suite lives at [`scripts/prompts/real_model_eval_prompts.jsonl`](scripts/prompts/real_model_eval_prompts.jsonl).
+
 ## Real-Model Metrics
 
 `real-model` mode can report:

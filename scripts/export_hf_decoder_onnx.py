@@ -18,8 +18,18 @@ import json
 from dataclasses import dataclass
 from pathlib import Path
 
-from optimum.exporters.onnx import main_export
-from transformers import AutoTokenizer
+try:
+    from optimum.exporters.onnx import main_export
+    from transformers import AutoTokenizer
+except ModuleNotFoundError as exc:
+    missing = exc.name or "export dependency"
+    raise SystemExit(
+        "Missing Python export dependency "
+        f"{missing!r}. Install the real-model export stack first:\n"
+        "  python3 -m venv .venv-real-model-export\n"
+        "  . .venv-real-model-export/bin/activate\n"
+        "  pip install -r scripts/requirements-real-model.txt"
+    ) from exc
 
 
 @dataclass(frozen=True)
@@ -82,6 +92,15 @@ def parse_args() -> argparse.Namespace:
         default="cpu",
         choices=["cpu", "cuda"],
         help="Device to use during export.",
+    )
+    parser.add_argument(
+        "--attn-implementation",
+        default="eager",
+        choices=["eager", "sdpa"],
+        help=(
+            "Attention implementation to request during export. "
+            "Use eager by default because it tends to produce simpler ONNX graphs."
+        ),
     )
     parser.add_argument(
         "--trust-remote-code",
@@ -147,6 +166,7 @@ def main() -> None:
         dtype=args.dtype,
         device=args.device,
         trust_remote_code=trust_remote_code,
+        model_kwargs={"attn_implementation": args.attn_implementation},
     )
 
     write_manifest(
@@ -159,6 +179,7 @@ def main() -> None:
             "device": args.device,
             "opset": opset,
             "trust_remote_code": trust_remote_code,
+            "attn_implementation": args.attn_implementation,
             "notes": [
                 "TurboQuant real-model evaluation currently targets tract on CPU.",
                 "Use fp32 export unless you have validated tract support for another dtype.",

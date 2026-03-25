@@ -155,7 +155,7 @@ pub struct RealModelRunner {
     model_dir: PathBuf,
     spec: DecoderSpec,
     tokenizer: Tokenizer,
-    runnable: TypedRunnableModel<TypedModel>,
+    model: InferenceModel,
     io: DecoderIoLayout,
 }
 
@@ -183,19 +183,16 @@ impl RealModelRunner {
         })?;
 
         let onnx_path = resolve_onnx_path(&model_dir)?;
-        let typed = tract_onnx::onnx()
+        let model = tract_onnx::onnx()
             .model_for_path(&onnx_path)
-            .map_err(onnx_error)?
-            .into_optimized()
             .map_err(onnx_error)?;
-        let io = DecoderIoLayout::infer(&typed, &spec)?;
-        let runnable = typed.into_runnable().map_err(onnx_error)?;
+        let io = DecoderIoLayout::infer(&model, &spec)?;
 
         Ok(Self {
             model_dir,
             spec,
             tokenizer,
-            runnable,
+            model,
             io,
         })
     }
@@ -410,8 +407,21 @@ impl RealModelRunner {
             })
             .collect::<Result<TVec<_>>>()?;
 
-        let outputs = self.runnable.run(concrete_inputs).map_err(onnx_error)?;
+        let runnable = self.runnable_for_inputs(&concrete_inputs)?;
+        let outputs = runnable.run(concrete_inputs).map_err(onnx_error)?;
         ModelRunOutputs::from_outputs(outputs, &self.io, &self.spec)
+    }
+
+    fn runnable_for_inputs(&self, inputs: &TVec<TValue>) -> Result<TypedRunnableModel<TypedModel>> {
+        let mut model = self.model.clone();
+        for (index, value) in inputs.iter().enumerate() {
+            let tensor = value.clone().into_tensor();
+            model
+                .set_input_fact(index, InferenceFact::dt_shape_from_tensor(&tensor))
+                .map_err(onnx_error)?;
+        }
+        let typed = model.into_typed().map_err(onnx_error)?;
+        typed.into_runnable().map_err(onnx_error)
     }
 }
 
@@ -918,9 +928,12 @@ impl DecoderSpec {
 struct HfConfig {
     #[serde(rename = "_name_or_path")]
     name_or_path: Option<String>,
+    #[serde(alias = "n_layer")]
     num_hidden_layers: Option<usize>,
+    #[serde(alias = "n_head")]
     num_attention_heads: Option<usize>,
     num_key_value_heads: Option<usize>,
+    #[serde(alias = "n_embd")]
     hidden_size: Option<usize>,
     head_dim: Option<usize>,
     bos_token_id: Option<u32>,
@@ -944,7 +957,7 @@ struct DecoderIoLayout {
 }
 
 impl DecoderIoLayout {
-    fn infer(model: &TypedModel, spec: &DecoderSpec) -> Result<Self> {
+    fn infer(model: &InferenceModel, spec: &DecoderSpec) -> Result<Self> {
         let mut input_names = vec![String::new(); model.input_outlets().map_err(onnx_error)?.len()];
         let mut input_slots = Vec::new();
         let mut past_inputs = Vec::new();
@@ -960,7 +973,12 @@ impl DecoderIoLayout {
             let node = model.node(outlet.node);
             let name = node.name.clone();
             input_names[index] = name.clone();
-            let fact = model.outlet_fact(outlet).map_err(onnx_error)?;
+            let typed_fact = model
+                .outlet_fact(outlet)
+                .map_err(onnx_error)?
+                .to_typed_fact()
+                .map_err(onnx_error)?;
+            let fact = typed_fact.as_ref();
             let role = if name == "input_ids" {
                 InputRole::InputIds
             } else if name == "attention_mask" {
@@ -1015,7 +1033,10 @@ impl DecoderIoLayout {
             .copied()
             .enumerate()
         {
-            let name = model.node(outlet.node).name.clone();
+            let name = model
+                .outlet_label(outlet)
+                .map(str::to_string)
+                .unwrap_or_else(|| model.node(outlet.node).name.clone());
             if name == "logits" {
                 logits_index = Some(index);
             } else if let Some((layer, kind)) = parse_present_output(&name) {
@@ -1562,4 +1583,49 @@ fn argmax_u32(values: &[f32]) -> u32 {
 
 fn onnx_error(error: impl std::fmt::Display) -> TurboQuantError {
     TurboQuantError::Onnx(error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DecoderSpec;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn decoder_spec_accepts_gpt2_config_aliases() {
+        let fixture_dir = temp_fixture_dir("real-model-gpt2-config");
+        fs::create_dir_all(&fixture_dir).expect("fixture directory should be created");
+        fs::write(
+            fixture_dir.join("config.json"),
+            r#"{
+  "_name_or_path": "distilgpt2",
+  "n_layer": 6,
+  "n_head": 12,
+  "n_embd": 768,
+  "bos_token_id": 50256,
+  "eos_token_id": 50256
+}
+"#,
+        )
+        .expect("fixture config should be written");
+
+        let spec = DecoderSpec::load(&fixture_dir).expect("gpt2 config aliases should load");
+        assert_eq!(spec.model_id, "distilgpt2");
+        assert_eq!(spec.num_hidden_layers, 6);
+        assert_eq!(spec.num_key_value_heads, 12);
+        assert_eq!(spec.head_dim, 64);
+        assert_eq!(spec.bos_token_id, Some(50256));
+        assert_eq!(spec.eos_token_ids, vec![50256]);
+
+        fs::remove_dir_all(&fixture_dir).expect("fixture cleanup should succeed");
+    }
+
+    fn temp_fixture_dir(prefix: &str) -> PathBuf {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock should be after unix epoch")
+            .as_nanos();
+        std::env::temp_dir().join(format!("{prefix}-{}-{unique}", std::process::id()))
+    }
 }
