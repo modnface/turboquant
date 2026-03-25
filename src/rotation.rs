@@ -9,7 +9,7 @@ use crate::error::{Result, TurboQuantError};
 /// of a random Gaussian matrix. Rotation preserves norms and is the key
 /// step in TurboQuant to decorrelate and uniformly distribute coordinates
 /// before scalar quantization.
-#[derive(Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct RandomRotation {
     /// The d×d orthogonal matrix Π (stored column-major via nalgebra).
     matrix: DMatrix<f64>,

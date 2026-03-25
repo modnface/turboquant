@@ -140,6 +140,70 @@ The rotation ensures coordinates are approximately i.i.d. Beta(d/2, (d-1)/2), ma
 2. Stage 2: QJL 1-bit sketch of residual `r`
 3. Estimate: `⟨x, y⟩ ≈ ⟨x̃_mse, y⟩ + γ√(π/2)/d · ⟨sign(Sr), Sy⟩`
 
+## Architecture
+
+```
+Input vector (unit-norm)
+    │
+    ▼
+┌─────────────────────┐
+│  Random Rotation Π   │  Decorrelates coordinates → i.i.d. Beta distribution
+└─────────────────────┘
+    │
+    ├──────────────────────────────┐
+    ▼                              ▼
+┌──────────────┐          ┌──────────────────────┐
+│ Lloyd-Max    │          │ TurboQuantProd        │
+│ Scalar Quant │          │ (b-1) bits MSE        │
+│ (MSE stage)  │          │ + 1 bit QJL residual  │
+└──────────────┘          └──────────────────────┘
+```
+
+Key modules:
+- `rotation.rs` — Random orthogonal matrix via QR decomposition of Gaussian
+- `codebook.rs` — Lloyd-Max optimal codebook for Beta/Gaussian distributions
+- `turboquant_mse.rs` — Stage 1: rotation + scalar quantization
+- `qjl.rs` — Quantized Johnson-Lindenstrauss 1-bit sketch
+- `turboquant_prod.rs` — Two-stage inner-product-optimal quantizer
+- `polar.rs` — Hierarchical polar-coordinate quantizer
+- `batch.rs` / `bitpack.rs` — Bit-packed batch storage
+- `kv_cache.rs` — Single-head and multi-head quantized KV cache
+
+## Project Status
+
+**v0.1.0 — Alpha.** All core algorithms are implemented and tested (98 tests). Suitable for research and experimentation. Not yet recommended for production inference without further benchmarking against your specific workload.
+
+**Known limitations:**
+- Memory usage is O(d^2) for rotation and QJL matrices (dense d x d)
+- No SIMD or GPU acceleration yet
+- PolarQuant requires power-of-2 dimensions
+- No async or thread-safe cache (single-threaded only)
+
+## Contributing
+
+```bash
+# Setup
+git clone https://github.com/abdelstark/turboquant.git
+cd turboquant
+
+# Development cycle
+cargo test              # Run all tests
+cargo clippy -- -D warnings  # Lint (zero warnings required)
+cargo fmt               # Format code
+
+# Run examples
+cargo run --example basic_quantize
+cargo run --example kv_cache
+cargo run --release --example benchmark
+```
+
+Commit messages follow conventional format: `type(scope): description`
+Types: `feat`, `fix`, `refactor`, `test`, `docs`, `perf`, `chore`
+
+## License
+
+MIT — see [LICENSE](LICENSE).
+
 ## References
 
 - TurboQuant paper (Google Research, 2024)

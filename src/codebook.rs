@@ -269,4 +269,37 @@ mod tests {
             assert!(*c > -1.0 && *c < 1.0, "centroid {} out of range", c);
         }
     }
+
+    #[test]
+    fn test_codebook_cache_get_or_generate() {
+        let mut cache = CodebookCache::new();
+        // First call generates the codebook
+        let cb1 = cache.get_or_generate(64, 2).unwrap();
+        let centroids1 = cb1.centroids.clone();
+        // Second call returns the cached version (same centroids)
+        let cb2 = cache.get_or_generate(64, 2).unwrap();
+        assert_eq!(centroids1, cb2.centroids);
+    }
+
+    #[test]
+    fn test_codebook_cache_different_configs() {
+        let mut cache = CodebookCache::new();
+        let len1 = cache.get_or_generate(64, 2).unwrap().centroids.len();
+        let len2 = cache.get_or_generate(64, 4).unwrap().centroids.len();
+        // Different bit widths → different codebooks
+        assert_ne!(len1, len2);
+    }
+
+    #[test]
+    fn test_codebook_cache_default() {
+        let mut cache = CodebookCache::default();
+        assert!(cache.get_or_generate(32, 2).is_ok());
+    }
+
+    #[test]
+    fn test_codebook_cache_invalid_params() {
+        let mut cache = CodebookCache::new();
+        assert!(cache.get_or_generate(0, 2).is_err());
+        assert!(cache.get_or_generate(64, 0).is_err());
+    }
 }

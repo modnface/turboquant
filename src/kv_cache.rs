@@ -190,7 +190,9 @@ impl QuantizedKVCache {
         // Quantize only the new keys and extend the existing batch
         match self.config.key_strategy {
             QuantStrategy::MSE => {
-                let kq = self.key_quantizer_mse.as_ref().unwrap();
+                let kq = self.key_quantizer_mse.as_ref().ok_or_else(|| {
+                    TurboQuantError::Internal("MSE key quantizer not initialized".into())
+                })?;
                 let new_batch = batch_quantize_mse(kq, keys)?;
                 match &mut self.keys {
                     Some(QuantizedKeys::MSE(existing)) => existing.extend(&new_batch)?,
@@ -198,7 +200,9 @@ impl QuantizedKVCache {
                 }
             }
             QuantStrategy::Prod => {
-                let kq = self.key_quantizer_prod.as_ref().unwrap();
+                let kq = self.key_quantizer_prod.as_ref().ok_or_else(|| {
+                    TurboQuantError::Internal("Prod key quantizer not initialized".into())
+                })?;
                 let new_batch = batch_quantize_prod(kq, keys)?;
                 match &mut self.keys {
                     Some(QuantizedKeys::Prod(existing)) => existing.extend(&new_batch)?,
@@ -287,11 +291,15 @@ impl QuantizedKVCache {
 
         match &self.keys {
             Some(QuantizedKeys::MSE(batch)) => {
-                let kq = self.key_quantizer_mse.as_ref().unwrap();
+                let kq = self.key_quantizer_mse.as_ref().ok_or_else(|| {
+                    TurboQuantError::Internal("MSE key quantizer not initialized".into())
+                })?;
                 batch_attention_scores_mse(kq, batch, query)
             }
             Some(QuantizedKeys::Prod(batch)) => {
-                let kq = self.key_quantizer_prod.as_ref().unwrap();
+                let kq = self.key_quantizer_prod.as_ref().ok_or_else(|| {
+                    TurboQuantError::Internal("Prod key quantizer not initialized".into())
+                })?;
                 batch_estimate_inner_products(kq, batch, query)
             }
             None => Ok(Vec::new()),
