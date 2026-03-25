@@ -12,7 +12,7 @@ Current status as of 2026-03-25: alpha. Suitable for local research, benchmarkin
 
 ```toml
 [dependencies]
-turboquant = "0.1.0"
+turboquant = "0.1.1"
 ```
 
 Rust `1.87.0+` is required.

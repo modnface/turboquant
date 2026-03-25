@@ -1,6 +1,6 @@
 [package]
 name = "turboquant"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 rust-version = "1.87.0"
 description = "Implementation of Google's TurboQuant algorithm for vector quantization"
@@ -8,6 +8,14 @@ license = "MIT"
 repository = "https://github.com/abdelstark/turboquant"
 keywords = ["quantization", "kv-cache", "llm", "compression", "vector"]
 categories = ["algorithms", "science", "compression"]
+exclude = [
+    "/.tmp-fixture-venv/",
+    "/.venv-real-model-export/",
+    "/artifacts/",
+    "/prompts.txt",
+    "/scripts/__pycache__/",
+    "/target/",
+]
 
 [[bin]]
 name = "turboquant"

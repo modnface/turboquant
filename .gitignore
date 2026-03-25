@@ -1,4 +1,9 @@
 /target
+.tmp-fixture-venv/
+.venv-real-model-export/
+artifacts/
+prompts.txt
+scripts/__pycache__/
 *.swp
 *.swo
 *~
