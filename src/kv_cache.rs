@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 
+use crate::backend::{weighted_sum_in_place, ExecutionBackend};
 use crate::batch::{
     batch_attention_scores_mse, batch_dequantize_mse, batch_estimate_inner_products,
     batch_quantize_mse, batch_quantize_prod, BatchQuantizedMSE, BatchQuantizedProd,
@@ -407,9 +408,7 @@ impl QuantizedKVCache {
         // Weighted sum of values
         let mut output = vec![0.0; self.config.dim];
         for (w, v) in weights.iter().zip(values.iter()) {
-            for (o, &vi) in output.iter_mut().zip(v.iter()) {
-                *o += w * vi;
-            }
+            weighted_sum_in_place(ExecutionBackend::default(), &mut output, *w, v);
         }
 
         Ok(output)

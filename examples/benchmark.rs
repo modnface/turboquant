@@ -1,23 +1,300 @@
-//! TurboQuant Benchmark Suite
-//!
-//! Measures quantization throughput, accuracy, and memory usage across
-//! different configurations, dimensions, and bit widths.
-//!
-//! Run:
-//!   cargo run --release --example benchmark
-//!   cargo run --release --example benchmark -- --quick --json
-
-use std::env;
+use std::path::PathBuf;
 use std::time::Instant;
 
+use clap::Parser;
 use serde::Serialize;
-use turboquant::kv_cache::{
-    KVCacheConfig, MultiHeadConfig, MultiHeadKVCache, QuantStrategy, QuantizedKVCache,
+use turboquant::backend::{sum_squared_error, weighted_sum_in_place, ExecutionBackend};
+use turboquant::batch::{
+    batch_attention_scores_mse_with_backend, batch_dequantize_mse_with_backend,
+    batch_estimate_inner_products_with_backend, batch_quantize_mse_with_backend,
+    batch_quantize_prod_with_backend, BatchQuantizedMSE, BatchQuantizedProd,
 };
+#[cfg(feature = "gpu")]
+use turboquant::gpu::WgpuMseBatchRunner;
 use turboquant::polar::PolarQuant;
+#[cfg(feature = "gpu")]
+use turboquant::qjl::QJLQuantized;
+use turboquant::trace::KvTrace;
 use turboquant::turboquant_mse::TurboQuantMSE;
 use turboquant::turboquant_prod::{ProdQuantized, TurboQuantProd};
 use turboquant::utils::{inner_product, normalize};
+
+#[derive(Parser, Debug)]
+#[command(
+    about = "Benchmark TurboQuant on synthetic long-context workloads and exported real-model KV traces"
+)]
+struct Args {
+    #[arg(long)]
+    quick: bool,
+    #[arg(long)]
+    json: bool,
+    #[arg(long, default_value = "simd")]
+    backend: String,
+    #[arg(long, default_value_t = 4)]
+    bits: u8,
+    #[arg(long, default_value_t = 42)]
+    seed: u64,
+    #[arg(long)]
+    trace: Option<PathBuf>,
+    #[arg(long, default_value_t = 0)]
+    max_queries: usize,
+}
+
+#[derive(Debug, Clone)]
+struct EvalSample {
+    keys: Vec<Vec<f64>>,
+    values: Vec<Vec<f64>>,
+    queries: Vec<Vec<f64>>,
+    query_positions: Vec<usize>,
+}
+
+#[derive(Debug, Clone)]
+struct EvalWorkload {
+    name: String,
+    model: Option<String>,
+    source: String,
+    dim: usize,
+    samples: Vec<EvalSample>,
+}
+
+#[derive(Debug, Serialize)]
+struct BenchmarkRow {
+    workload: String,
+    source: String,
+    model: Option<String>,
+    algorithm: String,
+    backend: String,
+    bits: u8,
+    dim: usize,
+    samples: usize,
+    tokens: usize,
+    queries: usize,
+    key_mse: Option<f64>,
+    logit_rmse: f64,
+    output_rmse: f64,
+    recall_at_1: f64,
+    recall_at_5: f64,
+    recall_at_10: f64,
+    compressed_bytes: usize,
+    uncompressed_bytes: usize,
+    compression_ratio: f64,
+    quantize_tokens_per_second: f64,
+    query_tokens_per_second: f64,
+    aggregate_score: f64,
+}
+
+#[derive(Debug, Serialize)]
+struct BenchmarkReport {
+    mode: String,
+    backend: String,
+    bits: u8,
+    rows: Vec<BenchmarkRow>,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Algorithm {
+    Mse,
+    Prod,
+    Polar,
+}
+
+impl Algorithm {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Mse => "TurboQuantMSE",
+            Self::Prod => "TurboQuantProd",
+            Self::Polar => "PolarQuant",
+        }
+    }
+}
+
+#[derive(Default)]
+struct MetricsAccumulator {
+    query_count: usize,
+    logit_sq_error_sum: f64,
+    logit_count: usize,
+    output_sq_error_sum: f64,
+    output_count: usize,
+    recall_at_1_sum: f64,
+    recall_at_5_sum: f64,
+    recall_at_10_sum: f64,
+}
+
+impl MetricsAccumulator {
+    fn observe(
+        &mut self,
+        exact_scores: &[f64],
+        approx_scores: &[f64],
+        exact_output: &[f64],
+        approx_output: &[f64],
+    ) {
+        self.query_count += 1;
+        self.logit_sq_error_sum += exact_scores
+            .iter()
+            .zip(approx_scores.iter())
+            .map(|(left, right)| {
+                let delta = left - right;
+                delta * delta
+            })
+            .sum::<f64>();
+        self.logit_count += exact_scores.len();
+
+        self.output_sq_error_sum += exact_output
+            .iter()
+            .zip(approx_output.iter())
+            .map(|(left, right)| {
+                let delta = left - right;
+                delta * delta
+            })
+            .sum::<f64>();
+        self.output_count += exact_output.len();
+
+        self.recall_at_1_sum += recall_at_k(exact_scores, approx_scores, 1);
+        self.recall_at_5_sum += recall_at_k(exact_scores, approx_scores, 5);
+        self.recall_at_10_sum += recall_at_k(exact_scores, approx_scores, 10);
+    }
+
+    fn logit_rmse(&self) -> f64 {
+        if self.logit_count == 0 {
+            0.0
+        } else {
+            (self.logit_sq_error_sum / self.logit_count as f64).sqrt()
+        }
+    }
+
+    fn output_rmse(&self) -> f64 {
+        if self.output_count == 0 {
+            0.0
+        } else {
+            (self.output_sq_error_sum / self.output_count as f64).sqrt()
+        }
+    }
+
+    fn recall_at_1(&self) -> f64 {
+        average(self.recall_at_1_sum, self.query_count)
+    }
+
+    fn recall_at_5(&self) -> f64 {
+        average(self.recall_at_5_sum, self.query_count)
+    }
+
+    fn recall_at_10(&self) -> f64 {
+        average(self.recall_at_10_sum, self.query_count)
+    }
+}
+
+fn main() {
+    let args = Args::parse();
+    let backend = parse_backend(&args.backend);
+
+    let mut workloads = synthetic_workloads(args.quick, args.seed);
+    if let Some(path) = &args.trace {
+        workloads.push(load_trace_workload(path).unwrap());
+    }
+
+    let mut rows = Vec::new();
+    for workload in &workloads {
+        for algorithm in [Algorithm::Mse, Algorithm::Prod, Algorithm::Polar] {
+            rows.push(
+                evaluate_workload(
+                    workload,
+                    algorithm,
+                    backend,
+                    args.bits,
+                    args.seed,
+                    args.max_queries,
+                )
+                .unwrap(),
+            );
+        }
+    }
+
+    let report = BenchmarkReport {
+        mode: if args.quick { "quick" } else { "full" }.to_string(),
+        backend: backend.name().to_string(),
+        bits: args.bits,
+        rows,
+    };
+
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&report).unwrap());
+    } else {
+        print_report(&report);
+    }
+}
+
+fn parse_backend(value: &str) -> ExecutionBackend {
+    match value {
+        "scalar" => ExecutionBackend::Scalar,
+        "simd" => ExecutionBackend::Simd,
+        #[cfg(feature = "gpu")]
+        "wgpu" => ExecutionBackend::Wgpu,
+        other => panic!(
+            "unsupported backend {other}; use scalar, simd{}",
+            gpu_suffix()
+        ),
+    }
+}
+
+#[cfg(feature = "gpu")]
+fn gpu_suffix() -> &'static str {
+    ", or wgpu"
+}
+
+#[cfg(not(feature = "gpu"))]
+fn gpu_suffix() -> &'static str {
+    ""
+}
+
+fn synthetic_workloads(quick: bool, seed: u64) -> Vec<EvalWorkload> {
+    let presets = if quick {
+        vec![
+            ("gemma-2b-head", 256usize, 128usize, 12usize, 1usize),
+            ("mistral-7b-head", 128usize, 192usize, 16usize, 1usize),
+        ]
+    } else {
+        vec![
+            ("gemma-2b-head", 256usize, 1024usize, 96usize, 3usize),
+            ("mistral-7b-head", 128usize, 2048usize, 128usize, 4usize),
+            ("llama-3.1-8b-head", 128usize, 2048usize, 128usize, 4usize),
+        ]
+    };
+
+    presets
+        .into_iter()
+        .enumerate()
+        .map(
+            |(preset_index, (name, dim, tokens, queries, samples))| EvalWorkload {
+                name: name.to_string(),
+                model: Some(name.to_string()),
+                source: "synthetic".to_string(),
+                dim,
+                samples: (0..samples)
+                    .map(|sample_index| {
+                        synthetic_sample(
+                            dim,
+                            tokens,
+                            queries,
+                            seed + preset_index as u64 * 10_000 + sample_index as u64,
+                        )
+                    })
+                    .collect(),
+            },
+        )
+        .collect()
+}
+
+fn synthetic_sample(dim: usize, token_count: usize, query_count: usize, seed: u64) -> EvalSample {
+    let keys = random_unit_vectors(dim, token_count, seed);
+    let values = random_unit_vectors(dim, token_count, seed + 1);
+    let queries = random_unit_vectors(dim, query_count, seed + 2);
+    EvalSample {
+        keys,
+        values,
+        queries,
+        query_positions: evenly_spaced_positions(token_count, query_count),
+    }
+}
 
 fn random_unit_vectors(dim: usize, count: usize, seed: u64) -> Vec<Vec<f64>> {
     use rand::SeedableRng;
@@ -34,839 +311,508 @@ fn random_unit_vectors(dim: usize, count: usize, seed: u64) -> Vec<Vec<f64>> {
         .collect()
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum OutputFormat {
-    Text,
-    Json,
+fn evenly_spaced_positions(token_count: usize, query_count: usize) -> Vec<usize> {
+    if token_count == 0 || query_count == 0 {
+        return Vec::new();
+    }
+    if query_count == 1 {
+        return vec![token_count - 1];
+    }
+
+    let step = (token_count - 1) as f64 / (query_count - 1) as f64;
+    (0..query_count)
+        .map(|index| ((index as f64) * step).round() as usize)
+        .collect()
 }
 
-#[derive(Clone, Copy, Debug)]
-struct BenchmarkConfig {
-    quick: bool,
-    output_format: OutputFormat,
+fn load_trace_workload(path: &PathBuf) -> turboquant::Result<EvalWorkload> {
+    let trace = KvTrace::load(path)?;
+    let name = trace
+        .metadata
+        .benchmark
+        .clone()
+        .or_else(|| {
+            path.file_stem()
+                .map(|stem| stem.to_string_lossy().to_string())
+        })
+        .unwrap_or_else(|| "trace".to_string());
+    let source = trace
+        .metadata
+        .suite
+        .clone()
+        .unwrap_or_else(|| "trace".to_string());
+
+    let samples = trace
+        .samples
+        .into_iter()
+        .map(|sample| -> turboquant::Result<EvalSample> {
+            Ok(EvalSample {
+                keys: normalize_rows(sample.keys)?,
+                values: normalize_rows(sample.values)?,
+                queries: normalize_rows(sample.queries)?,
+                query_positions: sample.query_positions,
+            })
+        })
+        .collect::<turboquant::Result<Vec<_>>>()?;
+
+    Ok(EvalWorkload {
+        name,
+        model: trace.metadata.model,
+        source,
+        dim: trace.dim,
+        samples,
+    })
 }
 
-impl BenchmarkConfig {
-    fn mode(self) -> &'static str {
-        if self.quick {
-            "quick"
-        } else {
-            "full"
-        }
-    }
-
-    fn mse_dims(self) -> &'static [usize] {
-        if self.quick {
-            &[64, 128]
-        } else {
-            &[64, 128, 256, 512]
-        }
-    }
-
-    fn mse_vector_count(self) -> usize {
-        if self.quick {
-            20
-        } else {
-            100
-        }
-    }
-
-    fn prod_dims(self) -> &'static [usize] {
-        if self.quick {
-            &[64, 128]
-        } else {
-            &[64, 128, 256]
-        }
-    }
-
-    fn prod_vector_count(self) -> usize {
-        if self.quick {
-            20
-        } else {
-            50
-        }
-    }
-
-    fn polar_dims(self) -> &'static [usize] {
-        if self.quick {
-            &[8, 16, 32, 64]
-        } else {
-            &[8, 16, 32, 64, 128]
-        }
-    }
-
-    fn polar_vector_count(self) -> usize {
-        if self.quick {
-            20
-        } else {
-            50
-        }
-    }
-
-    fn throughput_count(self) -> usize {
-        if self.quick {
-            50
-        } else {
-            200
-        }
-    }
-
-    fn recall_db_size(self) -> usize {
-        if self.quick {
-            100
-        } else {
-            500
-        }
-    }
-
-    fn recall_query_count(self) -> usize {
-        if self.quick {
-            10
-        } else {
-            50
-        }
-    }
-
-    fn kv_batch_size(self) -> usize {
-        if self.quick {
-            8
-        } else {
-            16
-        }
-    }
-
-    fn kv_num_batches(self) -> usize {
-        if self.quick {
-            5
-        } else {
-            20
-        }
-    }
-
-    fn kv_query_count(self) -> usize {
-        if self.quick {
-            20
-        } else {
-            100
-        }
-    }
-
-    fn multi_head_num_heads(self) -> usize {
-        if self.quick {
-            4
-        } else {
-            8
-        }
-    }
-
-    fn multi_head_seq_len(self) -> usize {
-        if self.quick {
-            16
-        } else {
-            32
-        }
-    }
+fn normalize_rows(rows: Vec<Vec<f64>>) -> turboquant::Result<Vec<Vec<f64>>> {
+    rows.into_iter().map(|row| normalize(&row)).collect()
 }
 
-#[derive(Debug, Serialize)]
-struct BenchmarkReport {
-    mode: String,
-    mse_accuracy: Vec<MseAccuracyRow>,
-    prod_accuracy: Vec<ProdAccuracyRow>,
-    polar_accuracy: Vec<PolarAccuracyRow>,
-    throughput: Vec<ThroughputRow>,
-    recall_at_k: Vec<RecallRow>,
-    kv_cache_incremental: KvCacheRow,
-    multi_head_attention: MultiHeadRow,
-}
-
-#[derive(Debug, Serialize)]
-struct MseAccuracyRow {
-    dim: usize,
+fn evaluate_workload(
+    workload: &EvalWorkload,
+    algorithm: Algorithm,
+    backend: ExecutionBackend,
     bits: u8,
-    avg_mse: f64,
-    bound: f64,
-    compression_ratio: f64,
-}
+    seed: u64,
+    max_queries: usize,
+) -> turboquant::Result<BenchmarkRow> {
+    let dim = workload.dim;
+    let value_quantizer = TurboQuantMSE::new(dim, bits, seed.wrapping_add(1000))?;
+    let mse_quantizer = TurboQuantMSE::new(dim, bits, seed)?;
+    let prod_quantizer = TurboQuantProd::new(dim, bits.max(2), seed)?;
+    let polar_quantizer = PolarQuant::new(dim, seed, bits)?;
 
-#[derive(Debug, Serialize)]
-struct ProdAccuracyRow {
-    dim: usize,
-    bits: u8,
-    avg_abs_error: f64,
-    max_abs_error: f64,
-    bound: f64,
-}
+    #[cfg(feature = "gpu")]
+    let mse_runner = if matches!(backend, ExecutionBackend::Wgpu) {
+        Some(WgpuMseBatchRunner::new(&mse_quantizer)?)
+    } else {
+        None
+    };
+    #[cfg(not(feature = "gpu"))]
+    let _mse_runner: Option<()> = None;
 
-#[derive(Debug, Serialize)]
-struct PolarAccuracyRow {
-    dim: usize,
-    bits: u8,
-    avg_mse: f64,
-    compression_ratio: f64,
-}
+    #[cfg(feature = "gpu")]
+    let prod_runner = if matches!(backend, ExecutionBackend::Wgpu) {
+        Some(WgpuMseBatchRunner::new(prod_quantizer.mse_stage())?)
+    } else {
+        None
+    };
+    #[cfg(not(feature = "gpu"))]
+    let _prod_runner: Option<()> = None;
 
-#[derive(Debug, Serialize)]
-struct ThroughputRow {
-    method: String,
-    dim: usize,
-    bits: u8,
-    count: usize,
-    vectors_per_second: f64,
-}
+    let mut quantize_time = 0.0f64;
+    let mut query_time = 0.0f64;
+    let mut compressed_bytes = 0usize;
+    let mut token_count = 0usize;
+    let mut query_count = 0usize;
+    let mut key_mse_sum = 0.0f64;
+    let mut key_mse_batches = 0usize;
+    let mut metrics = MetricsAccumulator::default();
 
-#[derive(Debug, Serialize)]
-struct RecallRow {
-    method: String,
-    bits: u8,
-    recall_at_1: f64,
-    recall_at_5: f64,
-    recall_at_10: f64,
-}
+    for sample in &workload.samples {
+        token_count += sample.keys.len();
 
-#[derive(Debug, Serialize)]
-struct KvCacheRow {
-    dim: usize,
-    batch_size: usize,
-    num_batches: usize,
-    total_tokens: usize,
-    append_time_ms: f64,
-    append_tokens_per_second: f64,
-    attention_query_count: usize,
-    average_query_time_ms: f64,
-    compressed_bytes: usize,
-    compression_ratio: f64,
-}
+        let value_start = Instant::now();
+        let value_batch =
+            batch_quantize_mse_with_backend(backend, &value_quantizer, &sample.values)?;
+        let value_quantize_ms = value_start.elapsed().as_secs_f64();
+        let reconstructed_values =
+            batch_dequantize_mse_with_backend(backend, &value_quantizer, &value_batch)?;
 
-#[derive(Debug, Serialize)]
-struct MultiHeadRow {
-    num_heads: usize,
-    head_dim: usize,
-    seq_len: usize,
-    append_time_ms: f64,
-    attention_output_time_ms: f64,
-    output_dim: usize,
-    compressed_bytes: usize,
-    uncompressed_bytes: usize,
-    compression_ratio: f64,
-}
-
-fn parse_args() -> BenchmarkConfig {
-    let mut quick = false;
-    let mut output_format = OutputFormat::Text;
-
-    for arg in env::args().skip(1) {
-        match arg.as_str() {
-            "--quick" => quick = true,
-            "--json" => output_format = OutputFormat::Json,
-            "--help" | "-h" => {
-                println!("Usage: cargo run --release --example benchmark -- [--quick] [--json]");
-                std::process::exit(0);
+        let key_start = Instant::now();
+        let prepared = match algorithm {
+            Algorithm::Mse => {
+                let batch = batch_quantize_mse_with_backend(backend, &mse_quantizer, &sample.keys)?;
+                let key_quantize_ms = key_start.elapsed().as_secs_f64();
+                let reconstructed =
+                    batch_dequantize_mse_with_backend(backend, &mse_quantizer, &batch)?;
+                quantize_time += value_quantize_ms + key_quantize_ms;
+                PreparedKeys::Mse {
+                    batch,
+                    reconstructed,
+                }
             }
-            other => {
-                eprintln!("unknown argument: {other}");
-                std::process::exit(2);
+            Algorithm::Prod => PreparedKeys::Prod {
+                batch: {
+                    let batch =
+                        batch_quantize_prod_with_backend(backend, &prod_quantizer, &sample.keys)?;
+                    quantize_time += value_quantize_ms + key_start.elapsed().as_secs_f64();
+                    batch
+                },
+            },
+            Algorithm::Polar => {
+                let quantized = sample
+                    .keys
+                    .iter()
+                    .map(|key| polar_quantizer.quantize(key))
+                    .collect::<turboquant::Result<Vec<_>>>()?;
+                let key_quantize_ms = key_start.elapsed().as_secs_f64();
+                let reconstructed = quantized
+                    .iter()
+                    .map(|item| polar_quantizer.dequantize(item))
+                    .collect::<turboquant::Result<Vec<_>>>()?;
+                quantize_time += value_quantize_ms + key_quantize_ms;
+                PreparedKeys::Polar {
+                    quantized,
+                    reconstructed,
+                }
             }
+        };
+
+        compressed_bytes += value_batch.total_bytes() + prepared.key_bytes();
+
+        if let Some(mse) = prepared.key_mse(&sample.keys, dim, &prod_quantizer)? {
+            key_mse_sum += mse;
+            key_mse_batches += 1;
+        }
+
+        let query_limit = max_queries_per_sample(sample.queries.len(), max_queries);
+        for query_index in 0..query_limit {
+            query_count += 1;
+            let position =
+                sample.query_positions[query_index].min(sample.keys.len().saturating_sub(1));
+            let prefix_len = position + 1;
+            let exact_scores =
+                attention_scores_exact(&sample.keys[..prefix_len], &sample.queries[query_index]);
+            let exact_output =
+                attention_output(&exact_scores, &sample.values[..prefix_len], dim, backend);
+
+            let query_start = Instant::now();
+            let approx_scores_all = match &prepared {
+                PreparedKeys::Mse { batch, .. } => score_mse(
+                    backend,
+                    &mse_quantizer,
+                    batch,
+                    &sample.queries[query_index],
+                    #[cfg(feature = "gpu")]
+                    mse_runner.as_ref(),
+                )?,
+                PreparedKeys::Prod { batch } => score_prod(
+                    backend,
+                    &prod_quantizer,
+                    batch,
+                    &sample.queries[query_index],
+                    #[cfg(feature = "gpu")]
+                    prod_runner.as_ref(),
+                )?,
+                PreparedKeys::Polar { reconstructed, .. } => {
+                    attention_scores_exact(&reconstructed[..], &sample.queries[query_index])
+                }
+            };
+            let approx_scores = approx_scores_all[..prefix_len].to_vec();
+            let approx_output = attention_output(
+                &approx_scores,
+                &reconstructed_values[..prefix_len],
+                dim,
+                backend,
+            );
+            query_time += query_start.elapsed().as_secs_f64();
+
+            metrics.observe(&exact_scores, &approx_scores, &exact_output, &approx_output);
         }
     }
 
-    BenchmarkConfig {
-        quick,
-        output_format,
+    let uncompressed_bytes = token_count * dim * std::mem::size_of::<f32>() * 2;
+    let compression_ratio = if compressed_bytes == 0 {
+        0.0
+    } else {
+        uncompressed_bytes as f64 / compressed_bytes as f64
+    };
+    let recall_mean =
+        (metrics.recall_at_1() + metrics.recall_at_5() + metrics.recall_at_10()) / 3.0;
+    let aggregate_score = aggregate_score(
+        metrics.logit_rmse(),
+        metrics.output_rmse(),
+        recall_mean,
+        compression_ratio,
+    );
+
+    Ok(BenchmarkRow {
+        workload: workload.name.clone(),
+        source: workload.source.clone(),
+        model: workload.model.clone(),
+        algorithm: algorithm.name().to_string(),
+        backend: backend.name().to_string(),
+        bits,
+        dim,
+        samples: workload.samples.len(),
+        tokens: token_count,
+        queries: query_count,
+        key_mse: if key_mse_batches == 0 {
+            None
+        } else {
+            Some(key_mse_sum / key_mse_batches as f64)
+        },
+        logit_rmse: metrics.logit_rmse(),
+        output_rmse: metrics.output_rmse(),
+        recall_at_1: metrics.recall_at_1(),
+        recall_at_5: metrics.recall_at_5(),
+        recall_at_10: metrics.recall_at_10(),
+        compressed_bytes,
+        uncompressed_bytes,
+        compression_ratio,
+        quantize_tokens_per_second: rate(token_count, quantize_time),
+        query_tokens_per_second: rate(query_count, query_time),
+        aggregate_score,
+    })
+}
+
+enum PreparedKeys {
+    Mse {
+        batch: BatchQuantizedMSE,
+        reconstructed: Vec<Vec<f64>>,
+    },
+    Prod {
+        batch: BatchQuantizedProd,
+    },
+    Polar {
+        quantized: Vec<turboquant::polar::PolarQuantized>,
+        reconstructed: Vec<Vec<f64>>,
+    },
+}
+
+impl PreparedKeys {
+    fn key_bytes(&self) -> usize {
+        match self {
+            Self::Mse { batch, .. } => batch.total_bytes(),
+            Self::Prod { batch } => batch.total_bytes(),
+            Self::Polar { quantized, .. } => quantized
+                .iter()
+                .map(|item| item.bytes().ceil() as usize)
+                .sum(),
+        }
+    }
+
+    fn key_mse(
+        &self,
+        exact_keys: &[Vec<f64>],
+        dim: usize,
+        prod_quantizer: &TurboQuantProd,
+    ) -> turboquant::Result<Option<f64>> {
+        match self {
+            Self::Mse { reconstructed, .. } | Self::Polar { reconstructed, .. } => {
+                Ok(Some(average_squared_error(exact_keys, reconstructed, dim)))
+            }
+            Self::Prod { batch } => {
+                let mut total = 0.0;
+                for index in 0..batch.len() {
+                    let quantized = ProdQuantized {
+                        mse_indices: batch.unpack_mse_indices(index).unwrap(),
+                        qjl_signs: batch.unpack_qjl_signs(index).unwrap(),
+                        residual_norm: batch.residual_norm(index).unwrap(),
+                        bit_width: batch.bit_width,
+                        dim: batch.dim,
+                    };
+                    let reconstructed = prod_quantizer.dequantize(&quantized)?;
+                    total += sum_squared_error(
+                        ExecutionBackend::default(),
+                        &exact_keys[index],
+                        &reconstructed,
+                    ) / dim as f64;
+                }
+                Ok(Some(average(total, batch.len())))
+            }
+        }
     }
 }
 
-fn main() {
-    let config = parse_args();
-    let report = BenchmarkReport {
-        mode: config.mode().to_string(),
-        mse_accuracy: bench_mse_accuracy(config),
-        prod_accuracy: bench_prod_accuracy(config),
-        polar_accuracy: bench_polar_accuracy(config),
-        throughput: bench_quantize_throughput(config),
-        recall_at_k: bench_recall_at_k(config),
-        kv_cache_incremental: bench_kv_cache_incremental(config),
-        multi_head_attention: bench_multi_head_attention(config),
+fn score_mse(
+    backend: ExecutionBackend,
+    quantizer: &TurboQuantMSE,
+    batch: &BatchQuantizedMSE,
+    query: &[f64],
+    #[cfg(feature = "gpu")] runner: Option<&WgpuMseBatchRunner>,
+) -> turboquant::Result<Vec<f64>> {
+    #[cfg(feature = "gpu")]
+    if matches!(backend, ExecutionBackend::Wgpu) {
+        return runner.unwrap().attention_scores(quantizer, batch, query);
+    }
+
+    batch_attention_scores_mse_with_backend(backend, quantizer, batch, query)
+}
+
+fn score_prod(
+    backend: ExecutionBackend,
+    quantizer: &TurboQuantProd,
+    batch: &BatchQuantizedProd,
+    query: &[f64],
+    #[cfg(feature = "gpu")] runner: Option<&WgpuMseBatchRunner>,
+) -> turboquant::Result<Vec<f64>> {
+    #[cfg(feature = "gpu")]
+    if matches!(backend, ExecutionBackend::Wgpu) {
+        let mse_indices = (0..batch.len())
+            .map(|index| batch.unpack_mse_indices(index).unwrap())
+            .collect::<Vec<_>>();
+        let mut scores = runner
+            .unwrap()
+            .mse_stage_scores_from_indices(&mse_indices, query)?;
+
+        for (index, score) in scores.iter_mut().enumerate() {
+            let correction = quantizer.qjl_stage().estimate_inner_product(
+                &QJLQuantized {
+                    signs: batch.unpack_qjl_signs(index).unwrap(),
+                    residual_norm: batch.residual_norm(index).unwrap(),
+                    dim: batch.dim,
+                },
+                query,
+            )?;
+            *score += correction;
+        }
+        return Ok(scores);
+    }
+
+    batch_estimate_inner_products_with_backend(backend, quantizer, batch, query)
+}
+
+fn attention_scores_exact(keys: &[Vec<f64>], query: &[f64]) -> Vec<f64> {
+    keys.iter().map(|key| inner_product(key, query)).collect()
+}
+
+fn attention_output(
+    scores: &[f64],
+    values: &[Vec<f64>],
+    dim: usize,
+    backend: ExecutionBackend,
+) -> Vec<f64> {
+    if scores.is_empty() {
+        return vec![0.0; dim];
+    }
+
+    let temperature = 1.0 / (dim as f64).sqrt();
+    let scaled: Vec<f64> = scores.iter().map(|score| score * temperature).collect();
+    let max_score = scaled.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let exp_scores: Vec<f64> = scaled
+        .iter()
+        .map(|score| (score - max_score).exp())
+        .collect();
+    let sum_exp: f64 = exp_scores.iter().sum();
+    let weights: Vec<f64> = exp_scores.iter().map(|score| score / sum_exp).collect();
+
+    let mut output = vec![0.0; dim];
+    for (weight, value) in weights.iter().zip(values.iter()) {
+        weighted_sum_in_place(backend, &mut output, *weight, value);
+    }
+    output
+}
+
+fn average_squared_error(left: &[Vec<f64>], right: &[Vec<f64>], dim: usize) -> f64 {
+    let mut total = 0.0;
+    for (lhs, rhs) in left.iter().zip(right.iter()) {
+        total += sum_squared_error(ExecutionBackend::default(), lhs, rhs) / dim as f64;
+    }
+    average(total, left.len())
+}
+
+fn recall_at_k(exact: &[f64], approx: &[f64], k: usize) -> f64 {
+    let k = k.min(exact.len()).min(approx.len());
+    if k == 0 {
+        return 0.0;
+    }
+
+    let exact_top = top_k_indices(exact, k);
+    let approx_top = top_k_indices(approx, k);
+    let hits = approx_top
+        .iter()
+        .filter(|index| exact_top.contains(index))
+        .count();
+    hits as f64 / k as f64
+}
+
+fn top_k_indices(values: &[f64], k: usize) -> Vec<usize> {
+    let mut indices: Vec<usize> = (0..values.len()).collect();
+    indices.sort_by(|left, right| {
+        values[*right]
+            .partial_cmp(&values[*left])
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    indices.truncate(k);
+    indices
+}
+
+fn aggregate_score(
+    logit_rmse: f64,
+    output_rmse: f64,
+    recall_mean: f64,
+    compression_ratio: f64,
+) -> f64 {
+    let logit_score = 1.0 / (1.0 + logit_rmse);
+    let output_score = 1.0 / (1.0 + output_rmse);
+    let memory_score = if compression_ratio <= 0.0 {
+        0.0
+    } else {
+        1.0 - (1.0 / compression_ratio).min(1.0)
     };
 
-    match config.output_format {
-        OutputFormat::Text => print_report(&report),
-        OutputFormat::Json => {
-            println!("{}", serde_json::to_string_pretty(&report).unwrap());
-        }
+    100.0 * (0.35 * recall_mean + 0.25 * logit_score + 0.20 * output_score + 0.20 * memory_score)
+}
+
+fn max_queries_per_sample(total: usize, max_queries: usize) -> usize {
+    if max_queries == 0 {
+        total
+    } else {
+        total.min(max_queries)
+    }
+}
+
+fn rate(count: usize, seconds: f64) -> f64 {
+    if seconds <= f64::EPSILON {
+        0.0
+    } else {
+        count as f64 / seconds
+    }
+}
+
+fn average(total: f64, count: usize) -> f64 {
+    if count == 0 {
+        0.0
+    } else {
+        total / count as f64
     }
 }
 
 fn print_report(report: &BenchmarkReport) {
-    println!("========================================");
-    println!("  TurboQuant Benchmark Suite ({})", report.mode);
-    println!("========================================\n");
-
-    print_mse_accuracy(&report.mse_accuracy);
-    print_prod_accuracy(&report.prod_accuracy);
-    print_polar_accuracy(&report.polar_accuracy);
-    print_throughput(&report.throughput);
-    print_recall(&report.recall_at_k);
-    print_kv_cache(&report.kv_cache_incremental);
-    print_multi_head(&report.multi_head_attention);
-
-    println!("========================================");
-    println!("  All benchmarks complete.");
-    println!("========================================");
-}
-
-fn print_mse_accuracy(rows: &[MseAccuracyRow]) {
-    println!("--- TurboQuantMSE: Accuracy vs Bit Width ---\n");
+    println!("==============================================");
     println!(
-        "  {:>6} {:>4}  {:>12} {:>12} {:>10}",
-        "dim", "bits", "avg_mse", "bound", "ratio"
+        " TurboQuant Evaluation ({}, backend={}, {}-bit)",
+        report.mode, report.backend, report.bits
+    );
+    println!(" Inspired by the TurboQuant paper's long-context scoring setup.");
+    println!("==============================================\n");
+    println!(
+        "  {:>18} {:>16} {:>6} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8}",
+        "workload", "algorithm", "dim", "logit", "output", "R@1", "R@5", "ratio", "score"
     );
     println!(
-        "  {:-<6} {:-<4}  {:-<12} {:-<12} {:-<10}",
-        "", "", "", "", ""
+        "  {:-<18} {:-<16} {:-<6} {:-<8} {:-<8} {:-<8} {:-<8} {:-<8} {:-<8}",
+        "", "", "", "", "", "", "", "", ""
     );
 
-    for row in rows {
+    for row in &report.rows {
         println!(
-            "  {:>6} {:>4}  {:>12.8} {:>12.8} {:>9.1}x",
-            row.dim, row.bits, row.avg_mse, row.bound, row.compression_ratio
+            "  {:>18} {:>16} {:>6} {:>8.4} {:>8.4} {:>8.3} {:>8.3} {:>7.1}x {:>7.1}",
+            row.workload,
+            row.algorithm,
+            row.dim,
+            row.logit_rmse,
+            row.output_rmse,
+            row.recall_at_1,
+            row.recall_at_5,
+            row.compression_ratio,
+            row.aggregate_score
         );
     }
-    println!();
-}
 
-fn print_prod_accuracy(rows: &[ProdAccuracyRow]) {
-    println!("--- TurboQuantProd: Inner Product Error ---\n");
-    println!(
-        "  {:>6} {:>4}  {:>14} {:>14} {:>14}",
-        "dim", "bits", "avg_|err|", "max_|err|", "bound"
-    );
-    println!(
-        "  {:-<6} {:-<4}  {:-<14} {:-<14} {:-<14}",
-        "", "", "", "", ""
-    );
-
-    for row in rows {
+    println!("\n  Additional metrics:");
+    for row in &report.rows {
         println!(
-            "  {:>6} {:>4}  {:>14.8} {:>14.8} {:>14.8}",
-            row.dim, row.bits, row.avg_abs_error, row.max_abs_error, row.bound
+            "  {} / {}: R@10={:.3}, quantize={:.0} tok/s, query={:.0} q/s, bytes={} -> {}",
+            row.workload,
+            row.algorithm,
+            row.recall_at_10,
+            row.quantize_tokens_per_second,
+            row.query_tokens_per_second,
+            row.uncompressed_bytes,
+            row.compressed_bytes
         );
-    }
-    println!();
-}
-
-fn print_polar_accuracy(rows: &[PolarAccuracyRow]) {
-    println!("--- PolarQuant: Reconstruction Accuracy ---\n");
-    println!(
-        "  {:>6} {:>4}  {:>12} {:>10}",
-        "dim", "bits", "avg_mse", "ratio"
-    );
-    println!("  {:-<6} {:-<4}  {:-<12} {:-<10}", "", "", "", "");
-
-    for row in rows {
-        println!(
-            "  {:>6} {:>4}  {:>12.8} {:>9.1}x",
-            row.dim, row.bits, row.avg_mse, row.compression_ratio
-        );
-    }
-    println!();
-}
-
-fn print_throughput(rows: &[ThroughputRow]) {
-    println!("--- Quantization Throughput ---\n");
-    println!(
-        "  {:>20} {:>6} {:>4}  {:>10} {:>12}",
-        "method", "dim", "bits", "count", "vectors/s"
-    );
-    println!(
-        "  {:-<20} {:-<6} {:-<4}  {:-<10} {:-<12}",
-        "", "", "", "", ""
-    );
-
-    for row in rows {
-        println!(
-            "  {:>20} {:>6} {:>4}  {:>10} {:>12.0}",
-            row.method, row.dim, row.bits, row.count, row.vectors_per_second
-        );
-    }
-    println!();
-}
-
-fn print_recall(rows: &[RecallRow]) {
-    println!("--- Recall@k: Approximate Nearest Neighbor Search ---\n");
-    println!(
-        "  {:>20} {:>4}  {:>10} {:>10} {:>10}",
-        "method", "bits", "R@1", "R@5", "R@10"
-    );
-    println!(
-        "  {:-<20} {:-<4}  {:-<10} {:-<10} {:-<10}",
-        "", "", "", "", ""
-    );
-
-    for row in rows {
-        println!(
-            "  {:>20} {:>4}  {:>10.4} {:>10.4} {:>10.4}",
-            row.method, row.bits, row.recall_at_1, row.recall_at_5, row.recall_at_10
-        );
-    }
-    println!();
-}
-
-fn print_kv_cache(row: &KvCacheRow) {
-    println!("--- KV Cache: Incremental Append Performance ---\n");
-    println!(
-        "  Appending {} batches of {} vectors (dim={})...",
-        row.num_batches, row.batch_size, row.dim
-    );
-    println!(
-        "  Total tokens: {}, Append time: {:.1}ms ({:.0} tokens/s)",
-        row.total_tokens, row.append_time_ms, row.append_tokens_per_second
-    );
-    println!(
-        "  Storage: {} bytes ({:.1}x compression)",
-        row.compressed_bytes, row.compression_ratio
-    );
-    println!(
-        "  Attention query: {:.2}ms avg ({} queries)",
-        row.average_query_time_ms, row.attention_query_count
-    );
-    println!();
-}
-
-fn print_multi_head(row: &MultiHeadRow) {
-    println!("--- Multi-Head KV Cache ---\n");
-    println!(
-        "  Config: {} heads x {} dim, {} tokens",
-        row.num_heads, row.head_dim, row.seq_len
-    );
-    println!("  Append time: {:.1}ms", row.append_time_ms);
-    println!(
-        "  Attention output time: {:.2}ms",
-        row.attention_output_time_ms
-    );
-    println!(
-        "  Output dim: {} ({}x{})",
-        row.output_dim, row.num_heads, row.head_dim
-    );
-    println!(
-        "  Memory: {} bytes compressed, {} bytes uncompressed ({:.1}x)",
-        row.compressed_bytes, row.uncompressed_bytes, row.compression_ratio
-    );
-    println!();
-}
-
-fn bench_mse_accuracy(config: BenchmarkConfig) -> Vec<MseAccuracyRow> {
-    let mut rows = Vec::new();
-
-    for &dim in config.mse_dims() {
-        let vectors = random_unit_vectors(dim, config.mse_vector_count(), 42);
-        for &bits in &[2u8, 3, 4] {
-            let tq = TurboQuantMSE::new(dim, bits, 42).unwrap();
-            let mut total_mse = 0.0;
-
-            for v in &vectors {
-                total_mse += tq.actual_mse(v).unwrap();
-            }
-
-            let avg_mse = total_mse / vectors.len() as f64;
-            let bound = tq.distortion_bound();
-            let q = tq.quantize(&vectors[0]).unwrap();
-
-            rows.push(MseAccuracyRow {
-                dim,
-                bits,
-                avg_mse,
-                bound,
-                compression_ratio: q.compression_ratio(),
-            });
-        }
-    }
-
-    rows
-}
-
-fn bench_prod_accuracy(config: BenchmarkConfig) -> Vec<ProdAccuracyRow> {
-    let mut rows = Vec::new();
-
-    for &dim in config.prod_dims() {
-        let vectors = random_unit_vectors(dim, config.prod_vector_count(), 7);
-        let queries = random_unit_vectors(dim, config.prod_vector_count(), 99);
-
-        for &bits in &[3u8, 4] {
-            let tq = TurboQuantProd::new(dim, bits, 7).unwrap();
-            let mut total_err = 0.0;
-            let mut max_err: f64 = 0.0;
-
-            for (v, q) in vectors.iter().zip(queries.iter()) {
-                let true_ip = inner_product(v, q);
-                let quant = tq.quantize(v).unwrap();
-                let est_ip = tq.estimate_inner_product(&quant, q).unwrap();
-                let err = (true_ip - est_ip).abs();
-                total_err += err;
-                max_err = max_err.max(err);
-            }
-
-            rows.push(ProdAccuracyRow {
-                dim,
-                bits,
-                avg_abs_error: total_err / vectors.len() as f64,
-                max_abs_error: max_err,
-                bound: tq.distortion_bound(1.0),
-            });
-        }
-    }
-
-    rows
-}
-
-fn bench_polar_accuracy(config: BenchmarkConfig) -> Vec<PolarAccuracyRow> {
-    let mut rows = Vec::new();
-
-    for &dim in config.polar_dims() {
-        let vectors = random_unit_vectors(dim, config.polar_vector_count(), 42);
-        for &bits in &[4u8, 8] {
-            let pq = PolarQuant::new(dim, 42, bits).unwrap();
-            let mut total_mse = 0.0;
-
-            for v in &vectors {
-                let q = pq.quantize(v).unwrap();
-                let recon = pq.dequantize(&q).unwrap();
-                let mse: f64 = v
-                    .iter()
-                    .zip(recon.iter())
-                    .map(|(a, b)| (a - b) * (a - b))
-                    .sum::<f64>()
-                    / dim as f64;
-                total_mse += mse;
-            }
-
-            let q = pq.quantize(&vectors[0]).unwrap();
-            rows.push(PolarAccuracyRow {
-                dim,
-                bits,
-                avg_mse: total_mse / vectors.len() as f64,
-                compression_ratio: q.compression_ratio(),
-            });
-        }
-    }
-
-    rows
-}
-
-fn bench_quantize_throughput(config: BenchmarkConfig) -> Vec<ThroughputRow> {
-    let dim = 128;
-    let count = config.throughput_count();
-    let vectors = random_unit_vectors(dim, count, 42);
-    let mut rows = Vec::new();
-
-    for &bits in &[2u8, 4] {
-        let tq = TurboQuantMSE::new(dim, bits, 42).unwrap();
-        let start = Instant::now();
-        for v in &vectors {
-            let _ = tq.quantize(v).unwrap();
-        }
-        let elapsed = start.elapsed();
-        rows.push(ThroughputRow {
-            method: "TurboQuantMSE".into(),
-            dim,
-            bits,
-            count,
-            vectors_per_second: count as f64 / elapsed.as_secs_f64(),
-        });
-    }
-
-    for &bits in &[3u8, 4] {
-        let tq = TurboQuantProd::new(dim, bits, 42).unwrap();
-        let start = Instant::now();
-        for v in &vectors {
-            let _ = tq.quantize(v).unwrap();
-        }
-        let elapsed = start.elapsed();
-        rows.push(ThroughputRow {
-            method: "TurboQuantProd".into(),
-            dim,
-            bits,
-            count,
-            vectors_per_second: count as f64 / elapsed.as_secs_f64(),
-        });
-    }
-
-    for &bits in &[4u8, 8] {
-        let pq = PolarQuant::new(dim, 42, bits).unwrap();
-        let start = Instant::now();
-        for v in &vectors {
-            let _ = pq.quantize(v).unwrap();
-        }
-        let elapsed = start.elapsed();
-        rows.push(ThroughputRow {
-            method: "PolarQuant".into(),
-            dim,
-            bits,
-            count,
-            vectors_per_second: count as f64 / elapsed.as_secs_f64(),
-        });
-    }
-
-    rows
-}
-
-fn bench_recall_at_k(config: BenchmarkConfig) -> Vec<RecallRow> {
-    let dim = 128;
-    let db_size = config.recall_db_size();
-    let num_queries = config.recall_query_count();
-    let ks = [1, 5, 10];
-
-    let database = random_unit_vectors(dim, db_size, 42);
-    let queries = random_unit_vectors(dim, num_queries, 99);
-
-    let ground_truth: Vec<Vec<usize>> = queries
-        .iter()
-        .map(|q| {
-            let mut scored: Vec<(usize, f64)> = database
-                .iter()
-                .enumerate()
-                .map(|(i, v)| (i, inner_product(q, v)))
-                .collect();
-            scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
-            scored.iter().map(|(i, _)| *i).collect()
-        })
-        .collect();
-
-    let mut rows = Vec::new();
-
-    for &bits in &[2u8, 3, 4] {
-        let tq = TurboQuantMSE::new(dim, bits, 42).unwrap();
-        let quantized_db: Vec<_> = database.iter().map(|v| tq.quantize(v).unwrap()).collect();
-        let reconstructed_db: Vec<_> = quantized_db
-            .iter()
-            .map(|q| tq.dequantize(q).unwrap())
-            .collect();
-
-        let recalls = compute_recalls(&queries, &reconstructed_db, &ground_truth, &ks, |q, v| {
-            inner_product(q, v)
-        });
-        rows.push(RecallRow {
-            method: "TurboQuantMSE".into(),
-            bits,
-            recall_at_1: recalls[0],
-            recall_at_5: recalls[1],
-            recall_at_10: recalls[2],
-        });
-    }
-
-    for &bits in &[3u8, 4] {
-        let tq = TurboQuantProd::new(dim, bits, 42).unwrap();
-        let quantized_db: Vec<_> = database.iter().map(|v| tq.quantize(v).unwrap()).collect();
-
-        let recalls = compute_recalls_prod(&queries, &quantized_db, &ground_truth, &ks, &tq);
-        rows.push(RecallRow {
-            method: "TurboQuantProd".into(),
-            bits,
-            recall_at_1: recalls[0],
-            recall_at_5: recalls[1],
-            recall_at_10: recalls[2],
-        });
-    }
-
-    for &bits in &[4u8, 8] {
-        let pq = PolarQuant::new(dim, 42, bits).unwrap();
-        let reconstructed_db: Vec<_> = database
-            .iter()
-            .map(|v| {
-                let q = pq.quantize(v).unwrap();
-                pq.dequantize(&q).unwrap()
-            })
-            .collect();
-
-        let recalls = compute_recalls(&queries, &reconstructed_db, &ground_truth, &ks, |q, v| {
-            inner_product(q, v)
-        });
-        rows.push(RecallRow {
-            method: "PolarQuant".into(),
-            bits,
-            recall_at_1: recalls[0],
-            recall_at_5: recalls[1],
-            recall_at_10: recalls[2],
-        });
-    }
-
-    rows
-}
-
-fn compute_recalls<F>(
-    queries: &[Vec<f64>],
-    reconstructed_db: &[Vec<f64>],
-    ground_truth: &[Vec<usize>],
-    ks: &[usize],
-    score_fn: F,
-) -> Vec<f64>
-where
-    F: Fn(&[f64], &[f64]) -> f64,
-{
-    let num_queries = queries.len();
-    let max_k = *ks.iter().max().unwrap();
-
-    let mut recalls = vec![0.0f64; ks.len()];
-
-    for (qi, query) in queries.iter().enumerate() {
-        let mut scored: Vec<(usize, f64)> = reconstructed_db
-            .iter()
-            .enumerate()
-            .map(|(i, v)| (i, score_fn(query, v)))
-            .collect();
-        scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
-
-        let approx_top: Vec<usize> = scored.iter().take(max_k).map(|(i, _)| *i).collect();
-
-        for (ki, &k) in ks.iter().enumerate() {
-            let true_top_k: std::collections::HashSet<usize> =
-                ground_truth[qi].iter().take(k).copied().collect();
-            let found = approx_top
-                .iter()
-                .take(k)
-                .filter(|i| true_top_k.contains(i))
-                .count();
-            recalls[ki] += found as f64 / k as f64;
-        }
-    }
-
-    recalls.iter().map(|r| r / num_queries as f64).collect()
-}
-
-fn compute_recalls_prod(
-    queries: &[Vec<f64>],
-    quantized_db: &[ProdQuantized],
-    ground_truth: &[Vec<usize>],
-    ks: &[usize],
-    tq: &TurboQuantProd,
-) -> Vec<f64> {
-    let num_queries = queries.len();
-    let max_k = *ks.iter().max().unwrap();
-
-    let mut recalls = vec![0.0f64; ks.len()];
-
-    for (qi, query) in queries.iter().enumerate() {
-        let mut scored: Vec<(usize, f64)> = quantized_db
-            .iter()
-            .enumerate()
-            .map(|(i, qv)| (i, tq.estimate_inner_product(qv, query).unwrap()))
-            .collect();
-        scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
-
-        let approx_top: Vec<usize> = scored.iter().take(max_k).map(|(i, _)| *i).collect();
-
-        for (ki, &k) in ks.iter().enumerate() {
-            let true_top_k: std::collections::HashSet<usize> =
-                ground_truth[qi].iter().take(k).copied().collect();
-            let found = approx_top
-                .iter()
-                .take(k)
-                .filter(|i| true_top_k.contains(i))
-                .count();
-            recalls[ki] += found as f64 / k as f64;
-        }
-    }
-
-    recalls.iter().map(|r| r / num_queries as f64).collect()
-}
-
-fn bench_kv_cache_incremental(config: BenchmarkConfig) -> KvCacheRow {
-    let dim = 128;
-    let batch_size = config.kv_batch_size();
-    let num_batches = config.kv_num_batches();
-
-    let cache_config = KVCacheConfig::new(dim)
-        .with_key_bits(4)
-        .with_value_bits(4)
-        .with_key_strategy(QuantStrategy::MSE)
-        .with_seed(42);
-
-    let mut cache = QuantizedKVCache::new(cache_config).unwrap();
-
-    let start = Instant::now();
-    for b in 0..num_batches {
-        let keys = random_unit_vectors(dim, batch_size, b as u64 * 100);
-        let vals = random_unit_vectors(dim, batch_size, b as u64 * 100 + 50);
-        cache.append(&keys, &vals).unwrap();
-    }
-    let append_elapsed = start.elapsed();
-
-    let stats = cache.stats();
-    let total_tokens = num_batches * batch_size;
-    let query = &random_unit_vectors(dim, 1, 999)[0];
-    let query_count = config.kv_query_count();
-    let start = Instant::now();
-    for _ in 0..query_count {
-        let _ = cache.attention_scores(query).unwrap();
-    }
-    let query_elapsed = start.elapsed();
-
-    KvCacheRow {
-        dim,
-        batch_size,
-        num_batches,
-        total_tokens,
-        append_time_ms: append_elapsed.as_secs_f64() * 1000.0,
-        append_tokens_per_second: total_tokens as f64 / append_elapsed.as_secs_f64(),
-        attention_query_count: query_count,
-        average_query_time_ms: query_elapsed.as_secs_f64() * 1000.0 / query_count as f64,
-        compressed_bytes: stats.total_bytes,
-        compression_ratio: stats.compression_ratio,
-    }
-}
-
-fn bench_multi_head_attention(config: BenchmarkConfig) -> MultiHeadRow {
-    let num_heads = config.multi_head_num_heads();
-    let head_dim = 64;
-    let seq_len = config.multi_head_seq_len();
-
-    let cache_config = MultiHeadConfig::new(
-        num_heads,
-        KVCacheConfig::new(head_dim)
-            .with_key_bits(4)
-            .with_value_bits(4)
-            .with_key_strategy(QuantStrategy::Prod)
-            .with_seed(42),
-    );
-
-    let mut cache = MultiHeadKVCache::new(cache_config).unwrap();
-
-    let keys: Vec<Vec<Vec<f64>>> = (0..num_heads)
-        .map(|h| random_unit_vectors(head_dim, seq_len, h as u64 * 1000))
-        .collect();
-    let values: Vec<Vec<Vec<f64>>> = (0..num_heads)
-        .map(|h| random_unit_vectors(head_dim, seq_len, h as u64 * 1000 + 500))
-        .collect();
-
-    let start = Instant::now();
-    cache.append_all(&keys, &values).unwrap();
-    let append_elapsed = start.elapsed();
-
-    let queries: Vec<Vec<f64>> = (0..num_heads)
-        .map(|h| {
-            random_unit_vectors(head_dim, 1, 9000 + h as u64)
-                .into_iter()
-                .next()
-                .unwrap()
-        })
-        .collect();
-
-    let start = Instant::now();
-    let outputs = cache.attention_output_all(&queries, 0.0).unwrap();
-    let query_elapsed = start.elapsed();
-
-    let concat = cache.concat_outputs(&outputs).unwrap();
-    let stats = cache.stats();
-
-    MultiHeadRow {
-        num_heads,
-        head_dim,
-        seq_len,
-        append_time_ms: append_elapsed.as_secs_f64() * 1000.0,
-        attention_output_time_ms: query_elapsed.as_secs_f64() * 1000.0,
-        output_dim: concat.len(),
-        compressed_bytes: stats.total_bytes,
-        uncompressed_bytes: stats.uncompressed_bytes,
-        compression_ratio: stats.compression_ratio,
     }
 }

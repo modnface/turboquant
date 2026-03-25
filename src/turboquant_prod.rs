@@ -224,6 +224,16 @@ impl TurboQuantProd {
         3.0_f64.sqrt() * std::f64::consts::PI * std::f64::consts::PI * y_norm * y_norm
             / (d * (4.0_f64).powf(b))
     }
+
+    /// Access the stage-1 MSE quantizer used inside the product quantizer.
+    pub fn mse_stage(&self) -> &TurboQuantMSE {
+        &self.mse_stage
+    }
+
+    /// Access the stage-2 QJL sketch used for residual correction.
+    pub fn qjl_stage(&self) -> &QJL {
+        &self.qjl_stage
+    }
 }
 
 #[cfg(test)]

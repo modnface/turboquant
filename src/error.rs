@@ -28,6 +28,12 @@ pub enum TurboQuantError {
     InvalidValue { context: String, value: f64 },
     #[error("Codebook not initialized for bit width {0}")]
     CodebookNotInitialized(u8),
+    #[error("Unsupported execution backend: {0}")]
+    UnsupportedBackend(String),
+    #[error("I/O error: {0}")]
+    Io(String),
+    #[error("Trace format error: {0}")]
+    TraceFormat(String),
     #[error("Internal error: {0}")]
     Internal(String),
 }
@@ -92,6 +98,15 @@ mod tests {
 
         let e = TurboQuantError::CodebookNotInitialized(4);
         assert!(e.to_string().contains("4"));
+
+        let e = TurboQuantError::UnsupportedBackend("wgpu prod path".into());
+        assert!(e.to_string().contains("wgpu"));
+
+        let e = TurboQuantError::Io("permission denied".into());
+        assert!(e.to_string().contains("permission denied"));
+
+        let e = TurboQuantError::TraceFormat("missing queries tensor".into());
+        assert!(e.to_string().contains("queries"));
 
         let e = TurboQuantError::Internal("test message".into());
         assert!(e.to_string().contains("test message"));

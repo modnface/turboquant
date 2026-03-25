@@ -1,3 +1,4 @@
+use crate::backend::{dot, squared_l2_norm, ExecutionBackend};
 use crate::error::{Result, TurboQuantError};
 
 const ZERO_NORM_EPSILON: f64 = 1e-12;
@@ -5,7 +6,7 @@ pub(crate) const UNIT_NORM_TOLERANCE: f64 = 1e-6;
 
 /// Compute L2 norm of a vector.
 pub fn norm(x: &[f64]) -> f64 {
-    x.iter().map(|v| v * v).sum::<f64>().sqrt()
+    squared_l2_norm(ExecutionBackend::default(), x).sqrt()
 }
 
 /// Normalize vector to unit sphere. Returns error if zero vector or NaN norm.
@@ -52,7 +53,7 @@ pub fn inner_product(x: &[f64], y: &[f64]) -> f64 {
         x.len(),
         y.len()
     );
-    x.iter().zip(y.iter()).map(|(a, b)| a * b).sum()
+    dot(ExecutionBackend::default(), x, y)
 }
 
 /// Beta distribution density for coordinates of a unit-sphere-uniform vector:

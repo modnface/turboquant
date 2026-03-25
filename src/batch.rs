@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 
+use crate::backend::ExecutionBackend;
 use crate::bitpack::{pack_signs, unpack_signs, BitPackedVector};
 use crate::error::{Result, TurboQuantError};
 use crate::turboquant_mse::TurboQuantMSE;
@@ -13,7 +14,7 @@ use crate::utils::inner_product;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BatchQuantizedMSE {
     /// Bit-packed indices for each vector.
-    packed_indices: Vec<BitPackedVector>,
+    pub(crate) packed_indices: Vec<BitPackedVector>,
     /// Bit width used for quantization.
     pub bit_width: u8,
     /// Vector dimension.
@@ -95,11 +96,11 @@ impl BatchQuantizedMSE {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BatchQuantizedProd {
     /// Bit-packed MSE indices for each vector.
-    packed_mse_indices: Vec<BitPackedVector>,
+    pub(crate) packed_mse_indices: Vec<BitPackedVector>,
     /// Bit-packed QJL signs for each vector.
-    packed_qjl_signs: Vec<Vec<u8>>,
+    pub(crate) packed_qjl_signs: Vec<Vec<u8>>,
     /// Residual norms (one per vector).
-    residual_norms: Vec<f64>,
+    pub(crate) residual_norms: Vec<f64>,
     /// Total bit width (MSE uses bit_width-1, QJL uses 1).
     pub bit_width: u8,
     /// Vector dimension.
@@ -133,6 +134,25 @@ impl BatchQuantizedProd {
             return 0.0;
         }
         uncompressed as f64 / total as f64
+    }
+
+    /// Unpack the stage-1 MSE indices for a specific vector.
+    pub fn unpack_mse_indices(&self, index: usize) -> Option<Vec<u8>> {
+        self.packed_mse_indices
+            .get(index)
+            .map(BitPackedVector::unpack)
+    }
+
+    /// Unpack the stage-2 QJL signs for a specific vector.
+    pub fn unpack_qjl_signs(&self, index: usize) -> Option<Vec<bool>> {
+        self.packed_qjl_signs
+            .get(index)
+            .map(|packed| unpack_signs(packed, self.dim))
+    }
+
+    /// Residual norm for a specific vector.
+    pub fn residual_norm(&self, index: usize) -> Option<f64> {
+        self.residual_norms.get(index).copied()
     }
 
     /// Append another batch to this one. Both must have the same dim and bit_width.
@@ -178,6 +198,30 @@ pub fn batch_quantize_mse(
     quantizer: &TurboQuantMSE,
     vectors: &[Vec<f64>],
 ) -> Result<BatchQuantizedMSE> {
+    batch_quantize_mse_with_backend(ExecutionBackend::default(), quantizer, vectors)
+}
+
+/// Quantize a batch of vectors using the specified execution backend.
+pub fn batch_quantize_mse_with_backend(
+    backend: ExecutionBackend,
+    quantizer: &TurboQuantMSE,
+    vectors: &[Vec<f64>],
+) -> Result<BatchQuantizedMSE> {
+    #[cfg(not(feature = "gpu"))]
+    let _ = backend;
+
+    #[cfg(feature = "gpu")]
+    if matches!(backend, ExecutionBackend::Wgpu) {
+        return crate::gpu::batch_quantize_mse_wgpu(quantizer, vectors);
+    }
+
+    batch_quantize_mse_cpu(quantizer, vectors)
+}
+
+fn batch_quantize_mse_cpu(
+    quantizer: &TurboQuantMSE,
+    vectors: &[Vec<f64>],
+) -> Result<BatchQuantizedMSE> {
     let mut packed_indices = Vec::with_capacity(vectors.len());
 
     for v in vectors {
@@ -197,6 +241,30 @@ pub fn batch_quantize_mse(
 ///
 /// Returns reconstructed vectors for all vectors in the batch.
 pub fn batch_dequantize_mse(
+    quantizer: &TurboQuantMSE,
+    batch: &BatchQuantizedMSE,
+) -> Result<Vec<Vec<f64>>> {
+    batch_dequantize_mse_with_backend(ExecutionBackend::default(), quantizer, batch)
+}
+
+/// Dequantize a batch of MSE vectors using the specified execution backend.
+pub fn batch_dequantize_mse_with_backend(
+    backend: ExecutionBackend,
+    quantizer: &TurboQuantMSE,
+    batch: &BatchQuantizedMSE,
+) -> Result<Vec<Vec<f64>>> {
+    #[cfg(not(feature = "gpu"))]
+    let _ = backend;
+
+    #[cfg(feature = "gpu")]
+    if matches!(backend, ExecutionBackend::Wgpu) {
+        return crate::gpu::batch_dequantize_mse_wgpu(quantizer, batch);
+    }
+
+    batch_dequantize_mse_cpu(quantizer, batch)
+}
+
+fn batch_dequantize_mse_cpu(
     quantizer: &TurboQuantMSE,
     batch: &BatchQuantizedMSE,
 ) -> Result<Vec<Vec<f64>>> {
@@ -220,6 +288,30 @@ pub fn batch_dequantize_mse(
 
 /// Quantize a batch of vectors using TurboQuantProd with bit-packed storage.
 pub fn batch_quantize_prod(
+    quantizer: &TurboQuantProd,
+    vectors: &[Vec<f64>],
+) -> Result<BatchQuantizedProd> {
+    batch_quantize_prod_with_backend(ExecutionBackend::default(), quantizer, vectors)
+}
+
+/// Quantize a batch of vectors using the specified execution backend.
+pub fn batch_quantize_prod_with_backend(
+    backend: ExecutionBackend,
+    quantizer: &TurboQuantProd,
+    vectors: &[Vec<f64>],
+) -> Result<BatchQuantizedProd> {
+    #[cfg(not(feature = "gpu"))]
+    let _ = backend;
+
+    #[cfg(feature = "gpu")]
+    if matches!(backend, ExecutionBackend::Wgpu) {
+        return crate::gpu::batch_quantize_prod_wgpu(quantizer, vectors);
+    }
+
+    batch_quantize_prod_cpu(quantizer, vectors)
+}
+
+fn batch_quantize_prod_cpu(
     quantizer: &TurboQuantProd,
     vectors: &[Vec<f64>],
 ) -> Result<BatchQuantizedProd> {
@@ -254,6 +346,19 @@ pub fn batch_estimate_inner_products(
     batch: &BatchQuantizedProd,
     query: &[f64],
 ) -> Result<Vec<f64>> {
+    batch_estimate_inner_products_with_backend(ExecutionBackend::default(), quantizer, batch, query)
+}
+
+/// Estimate inner products using the specified execution backend.
+pub fn batch_estimate_inner_products_with_backend(
+    backend: ExecutionBackend,
+    quantizer: &TurboQuantProd,
+    batch: &BatchQuantizedProd,
+    query: &[f64],
+) -> Result<Vec<f64>> {
+    #[cfg(not(feature = "gpu"))]
+    let _ = backend;
+
     if query.len() != batch.dim {
         return Err(TurboQuantError::DimensionMismatch {
             expected: batch.dim,
@@ -261,6 +366,19 @@ pub fn batch_estimate_inner_products(
         });
     }
 
+    #[cfg(feature = "gpu")]
+    if matches!(backend, ExecutionBackend::Wgpu) {
+        return crate::gpu::batch_estimate_inner_products_wgpu(quantizer, batch, query);
+    }
+
+    batch_estimate_inner_products_cpu(quantizer, batch, query)
+}
+
+fn batch_estimate_inner_products_cpu(
+    quantizer: &TurboQuantProd,
+    batch: &BatchQuantizedProd,
+    query: &[f64],
+) -> Result<Vec<f64>> {
     let mut scores = Vec::with_capacity(batch.len());
 
     for i in 0..batch.len() {
@@ -290,6 +408,19 @@ pub fn batch_attention_scores_mse(
     keys: &BatchQuantizedMSE,
     query: &[f64],
 ) -> Result<Vec<f64>> {
+    batch_attention_scores_mse_with_backend(ExecutionBackend::default(), quantizer, keys, query)
+}
+
+/// Compute attention scores using the specified execution backend.
+pub fn batch_attention_scores_mse_with_backend(
+    backend: ExecutionBackend,
+    quantizer: &TurboQuantMSE,
+    keys: &BatchQuantizedMSE,
+    query: &[f64],
+) -> Result<Vec<f64>> {
+    #[cfg(not(feature = "gpu"))]
+    let _ = backend;
+
     if query.len() != keys.dim {
         return Err(TurboQuantError::DimensionMismatch {
             expected: keys.dim,
@@ -297,7 +428,12 @@ pub fn batch_attention_scores_mse(
         });
     }
 
-    let reconstructed = batch_dequantize_mse(quantizer, keys)?;
+    #[cfg(feature = "gpu")]
+    if matches!(backend, ExecutionBackend::Wgpu) {
+        return crate::gpu::batch_attention_scores_mse_wgpu(quantizer, keys, query);
+    }
+
+    let reconstructed = batch_dequantize_mse_cpu(quantizer, keys)?;
     let scores: Vec<f64> = reconstructed
         .iter()
         .map(|k| inner_product(k, query))

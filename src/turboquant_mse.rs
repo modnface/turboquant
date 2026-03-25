@@ -1,3 +1,4 @@
+use crate::backend::{sum_squared_error, ExecutionBackend};
 use serde::{Deserialize, Serialize};
 
 use crate::codebook::{generate_codebook, Codebook};
@@ -180,18 +181,18 @@ impl TurboQuantMSE {
     pub fn actual_mse(&self, x: &[f64]) -> Result<f64> {
         let q = self.quantize(x)?;
         let x_approx = self.dequantize(&q)?;
-        let mse = x
-            .iter()
-            .zip(x_approx.iter())
-            .map(|(a, b)| (a - b) * (a - b))
-            .sum::<f64>()
-            / self.dim as f64;
+        let mse = sum_squared_error(ExecutionBackend::default(), x, &x_approx) / self.dim as f64;
         Ok(mse)
     }
 
     /// Access the codebook (for sharing with other components).
     pub fn codebook(&self) -> &Codebook {
         &self.quantizer.codebook
+    }
+
+    #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
+    pub(crate) fn rotation(&self) -> &RandomRotation {
+        &self.rotation
     }
 }
 
