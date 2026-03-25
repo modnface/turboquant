@@ -50,7 +50,9 @@ impl ScalarQuantizer {
         let max_idx = self.codebook.num_levels() as u8 - 1;
         for &idx in indices {
             if idx > max_idx {
-                return Err(TurboQuantError::CodebookNotInitialized(self.codebook.bit_width));
+                return Err(TurboQuantError::CodebookNotInitialized(
+                    self.codebook.bit_width,
+                ));
             }
         }
         Ok(())
@@ -92,10 +94,23 @@ mod tests {
     }
 
     #[test]
+    fn test_validate_indices_out_of_range() {
+        let sq = make_quantizer(64, 2);
+        // 2-bit → max index is 3
+        assert!(sq.validate_indices(&[0, 1, 2, 3]).is_ok());
+        assert!(sq.validate_indices(&[4]).is_err());
+    }
+
+    #[test]
     fn test_mse_decreases_with_bits() {
         let values: Vec<f64> = (0..1000).map(|i| ((i as f64) * 0.1).sin()).collect();
         let mse2 = make_quantizer(128, 2).mse(&values);
         let mse4 = make_quantizer(128, 4).mse(&values);
-        assert!(mse4 < mse2, "4-bit MSE {} should be less than 2-bit MSE {}", mse4, mse2);
+        assert!(
+            mse4 < mse2,
+            "4-bit MSE {} should be less than 2-bit MSE {}",
+            mse4,
+            mse2
+        );
     }
 }

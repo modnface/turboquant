@@ -161,7 +161,9 @@ fn main() {
 
         for (i, key) in keys.iter().enumerate() {
             let q = tq.quantize(key).expect("quantize failed");
-            let est_score = tq.estimate_inner_product(&q, &query).expect("estimation failed");
+            let est_score = tq
+                .estimate_inner_product(&q, &query)
+                .expect("estimation failed");
             total_ip_err += (true_scores[i] - est_score).abs();
             total_bytes += q.bytes();
         }
@@ -206,10 +208,16 @@ fn main() {
 
     let true_score_top = true_scores[true_top1];
     let prod_score_top = prod_scores[prod_top1];
-    println!("  True score: {:.6}, Estimated: {:.6}", true_score_top, prod_score_top);
+    println!(
+        "  True score: {:.6}, Estimated: {:.6}",
+        true_score_top, prod_score_top
+    );
 
     println!();
-    println!("  Total KV cache uncompressed: {} bytes", batch_size * 2 * dim * 4);
+    println!(
+        "  Total KV cache uncompressed: {} bytes",
+        batch_size * 2 * dim * 4
+    );
     let prod_4bit_bytes = batch_size * 2 * (dim * 4 / 8 + 4); // rough estimate
     println!(
         "  Total KV cache (TurboQuantProd 4-bit, approx): {} bytes",

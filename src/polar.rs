@@ -40,8 +40,8 @@ impl PolarQuantized {
         ((total_angles + 1) as f64 * self.bit_width as f64) / 8.0
     }
 
-    pub fn compression_ratio(&self, dim: usize) -> f64 {
-        (dim as f64 * 4.0) / self.bytes()
+    pub fn compression_ratio(&self) -> f64 {
+        (self.dim as f64 * 4.0) / self.bytes()
     }
 }
 
@@ -83,7 +83,7 @@ impl PolarQuant {
             // but we'll require power-of-2 for now.
             return Err(TurboQuantError::InvalidDimension(dim));
         }
-        if bit_width < 1 || bit_width > 8 {
+        if !(1..=8).contains(&bit_width) {
             return Err(TurboQuantError::InvalidBitWidth(bit_width));
         }
 
@@ -106,9 +106,8 @@ impl PolarQuant {
         // is uniform on [-π, π], but we use [0, π] after folding).
         // We use a uniform distribution approximation for angles.
         let mut codebooks = Vec::with_capacity(num_levels);
-        for level in 0..num_levels {
-            // Angle codebook: uniform on [0, π] is simpler to represent.
-            // We'll create a uniform codebook (centroids equally spaced).
+        for _level in 0..num_levels {
+            // Angle codebook: uniform on [-π, π] with equally spaced centroids.
             let k = 1usize << bit_width;
             let centroids: Vec<f64> = (0..k)
                 .map(|i| {
@@ -117,22 +116,24 @@ impl PolarQuant {
                     u * 2.0 * std::f64::consts::PI - std::f64::consts::PI
                 })
                 .collect();
-            let boundaries: Vec<f64> = centroids
-                .windows(2)
-                .map(|w| (w[0] + w[1]) / 2.0)
-                .collect();
-            codebooks.push(Codebook { centroids, boundaries, bit_width });
-            let _ = level; // suppress unused warning
+            let boundaries: Vec<f64> = centroids.windows(2).map(|w| (w[0] + w[1]) / 2.0).collect();
+            codebooks.push(Codebook {
+                centroids,
+                boundaries,
+                bit_width,
+            });
         }
 
         // Radius codebook: nonneg values, use Lloyd-Max on chi distribution
         // For simplicity, use a uniform codebook on [0, 2] (typical range).
         let k = 1usize << bit_width;
-        let centroids: Vec<f64> = (0..k)
-            .map(|i| (i as f64 + 0.5) / k as f64 * 2.0)
-            .collect();
+        let centroids: Vec<f64> = (0..k).map(|i| (i as f64 + 0.5) / k as f64 * 2.0).collect();
         let boundaries: Vec<f64> = centroids.windows(2).map(|w| (w[0] + w[1]) / 2.0).collect();
-        let radius_codebook = Codebook { centroids, boundaries, bit_width };
+        let radius_codebook = Codebook {
+            centroids,
+            boundaries,
+            bit_width,
+        };
 
         Ok(Self {
             preconditioner,
@@ -289,7 +290,11 @@ impl PolarQuant {
             })
             .collect();
 
-        let polar = PolarCoords { radius, angles, dim: self.dim };
+        let polar = PolarCoords {
+            radius,
+            angles,
+            dim: self.dim,
+        };
         self.from_polar(&polar)
     }
 
@@ -341,7 +346,13 @@ mod tests {
         let polar = pq.to_polar(&x).unwrap();
         // Total angles: dim - 1 = 7 distributed across num_levels = 3 levels
         let total_angles: usize = polar.angles.iter().map(|v| v.len()).sum();
-        assert_eq!(total_angles, dim - 1, "expected {} angles, got {}", dim - 1, total_angles);
+        assert_eq!(
+            total_angles,
+            dim - 1,
+            "expected {} angles, got {}",
+            dim - 1,
+            total_angles
+        );
     }
 
     #[test]

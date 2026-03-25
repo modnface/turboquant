@@ -53,7 +53,11 @@ impl RandomRotation {
         let matrix = q * sign_diag;
         let matrix_t = matrix.transpose();
 
-        Ok(Self { matrix, matrix_t, dim })
+        Ok(Self {
+            matrix,
+            matrix_t,
+            dim,
+        })
     }
 
     /// Apply the rotation: y = Π · x
@@ -136,5 +140,17 @@ mod tests {
         let rot = RandomRotation::new(4, 1).unwrap();
         let x = vec![1.0, 2.0]; // wrong size
         assert!(rot.rotate(&x).is_err());
+    }
+
+    #[test]
+    fn test_invalid_dimension_zero() {
+        assert!(RandomRotation::new(0, 1).is_err());
+    }
+
+    #[test]
+    fn test_rotate_inverse_dimension_mismatch() {
+        let rot = RandomRotation::new(4, 1).unwrap();
+        let y = vec![1.0, 2.0, 3.0]; // wrong size
+        assert!(rot.rotate_inverse(&y).is_err());
     }
 }

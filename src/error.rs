@@ -8,6 +8,8 @@ pub enum TurboQuantError {
     InvalidBitWidth(u8),
     #[error("Vector must be on unit sphere (norm ≈ 1), got norm = {0}")]
     NotUnitVector(f64),
+    #[error("Cannot normalize zero vector (norm = {0})")]
+    ZeroVector(f64),
     #[error("Dimension mismatch: expected {expected}, got {got}")]
     DimensionMismatch { expected: usize, got: usize },
     #[error("Codebook not initialized for bit width {0}")]

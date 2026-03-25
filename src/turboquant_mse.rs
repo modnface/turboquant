@@ -57,7 +57,7 @@ impl TurboQuantMSE {
         if dim == 0 {
             return Err(TurboQuantError::InvalidDimension(dim));
         }
-        if bit_width < 1 || bit_width > 8 {
+        if !(1..=8).contains(&bit_width) {
             return Err(TurboQuantError::InvalidBitWidth(bit_width));
         }
 
@@ -65,7 +65,12 @@ impl TurboQuantMSE {
         let codebook = generate_codebook(dim, bit_width, 100)?;
         let quantizer = ScalarQuantizer::from_codebook(codebook);
 
-        Ok(Self { rotation, quantizer, dim, bit_width })
+        Ok(Self {
+            rotation,
+            quantizer,
+            dim,
+            bit_width,
+        })
     }
 
     /// Create from a pre-computed codebook (useful when sharing codebooks).
@@ -73,7 +78,12 @@ impl TurboQuantMSE {
         let bit_width = codebook.bit_width;
         let rotation = RandomRotation::new(dim, seed)?;
         let quantizer = ScalarQuantizer::from_codebook(codebook);
-        Ok(Self { rotation, quantizer, dim, bit_width })
+        Ok(Self {
+            rotation,
+            quantizer,
+            dim,
+            bit_width,
+        })
     }
 
     /// Quantize a vector to its compressed representation.
@@ -180,9 +190,20 @@ mod tests {
     fn test_mse_decreases_with_bits() {
         let dim = 256;
         let x = random_unit_vector(dim, 999);
-        let mse2 = TurboQuantMSE::new(dim, 2, 42).unwrap().actual_mse(&x).unwrap();
-        let mse4 = TurboQuantMSE::new(dim, 4, 42).unwrap().actual_mse(&x).unwrap();
-        assert!(mse4 < mse2, "4-bit MSE {} should < 2-bit MSE {}", mse4, mse2);
+        let mse2 = TurboQuantMSE::new(dim, 2, 42)
+            .unwrap()
+            .actual_mse(&x)
+            .unwrap();
+        let mse4 = TurboQuantMSE::new(dim, 4, 42)
+            .unwrap()
+            .actual_mse(&x)
+            .unwrap();
+        assert!(
+            mse4 < mse2,
+            "4-bit MSE {} should < 2-bit MSE {}",
+            mse4,
+            mse2
+        );
     }
 
     #[test]
