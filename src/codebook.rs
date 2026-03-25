@@ -22,8 +22,25 @@ impl Codebook {
         self.centroids.len()
     }
 
+    /// Validate that a codebook index is in range for this codebook.
+    pub fn validate_index(&self, index: u8) -> Result<()> {
+        let max = self.num_levels().saturating_sub(1) as u8;
+        if index as usize >= self.num_levels() {
+            return Err(TurboQuantError::InvalidQuantizationIndex {
+                index,
+                max,
+                bit_width: self.bit_width,
+            });
+        }
+
+        Ok(())
+    }
+
     /// Find the quantization index for a scalar value using binary search
     /// on the pre-computed decision boundaries.
+    ///
+    /// This is a low-level fast path used by validated callers. Non-finite
+    /// values are not rejected here; NaN maps to index 0.
     ///
     /// NaN values are mapped to the first centroid (index 0).
     pub fn quantize_scalar(&self, value: f64) -> u8 {
@@ -42,9 +59,27 @@ impl Codebook {
         }
     }
 
+    /// Checked variant of [`Codebook::quantize_scalar`] that rejects non-finite input.
+    pub fn checked_quantize_scalar(&self, value: f64) -> Result<u8> {
+        if !value.is_finite() {
+            return Err(TurboQuantError::InvalidValue {
+                context: "codebook scalar value".into(),
+                value,
+            });
+        }
+
+        Ok(self.quantize_scalar(value))
+    }
+
     /// Decode a quantization index back to its centroid value.
     pub fn dequantize_scalar(&self, index: u8) -> f64 {
         self.centroids[index as usize]
+    }
+
+    /// Checked variant of [`Codebook::dequantize_scalar`] that validates the index.
+    pub fn checked_dequantize_scalar(&self, index: u8) -> Result<f64> {
+        self.validate_index(index)?;
+        Ok(self.dequantize_scalar(index))
     }
 }
 
@@ -349,5 +384,27 @@ mod tests {
         // Very large negative → should map to lowest centroid
         let idx_neg = cb.quantize_scalar(-100.0);
         assert_eq!(idx_neg, 0);
+    }
+
+    #[test]
+    fn test_checked_quantize_rejects_non_finite() {
+        let cb = generate_codebook(64, 4, 50).unwrap();
+        assert!(matches!(
+            cb.checked_quantize_scalar(f64::NAN),
+            Err(TurboQuantError::InvalidValue { .. })
+        ));
+        assert!(matches!(
+            cb.checked_quantize_scalar(f64::INFINITY),
+            Err(TurboQuantError::InvalidValue { .. })
+        ));
+    }
+
+    #[test]
+    fn test_checked_dequantize_rejects_invalid_index() {
+        let cb = generate_codebook(64, 2, 50).unwrap();
+        assert!(matches!(
+            cb.checked_dequantize_scalar(4),
+            Err(TurboQuantError::InvalidQuantizationIndex { .. })
+        ));
     }
 }

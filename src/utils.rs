@@ -1,5 +1,8 @@
 use crate::error::{Result, TurboQuantError};
 
+const ZERO_NORM_EPSILON: f64 = 1e-12;
+pub(crate) const UNIT_NORM_TOLERANCE: f64 = 1e-6;
+
 /// Compute L2 norm of a vector.
 pub fn norm(x: &[f64]) -> f64 {
     x.iter().map(|v| v * v).sum::<f64>().sqrt()
@@ -8,10 +11,32 @@ pub fn norm(x: &[f64]) -> f64 {
 /// Normalize vector to unit sphere. Returns error if zero vector or NaN norm.
 pub fn normalize(x: &[f64]) -> Result<Vec<f64>> {
     let n = norm(x);
-    if n.is_nan() || n.is_infinite() || n < 1e-12 {
+    if n.is_nan() || n.is_infinite() || n < ZERO_NORM_EPSILON {
         return Err(TurboQuantError::ZeroVector(n));
     }
     Ok(x.iter().map(|v| v / n).collect())
+}
+
+pub(crate) fn validate_finite_vector(x: &[f64], context: &str) -> Result<()> {
+    if let Some((index, &value)) = x.iter().enumerate().find(|(_, value)| !value.is_finite()) {
+        return Err(TurboQuantError::InvalidValue {
+            context: format!("{context}[{index}]"),
+            value,
+        });
+    }
+
+    Ok(())
+}
+
+pub(crate) fn validate_unit_vector(x: &[f64], context: &str) -> Result<()> {
+    validate_finite_vector(x, context)?;
+
+    let n = norm(x);
+    if (n - 1.0).abs() > UNIT_NORM_TOLERANCE {
+        return Err(TurboQuantError::NotUnitVector(n));
+    }
+
+    Ok(())
 }
 
 /// Dot product of two vectors.

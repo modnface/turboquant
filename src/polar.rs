@@ -5,6 +5,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::codebook::Codebook;
 use crate::error::{Result, TurboQuantError};
+use crate::scalar_quant::ScalarQuantizer;
+use crate::utils::validate_finite_vector;
 
 /// Polar coordinate representation of a vector.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -73,6 +75,94 @@ pub struct PolarQuant {
 }
 
 impl PolarQuant {
+    fn expected_angle_count(&self, level: usize) -> usize {
+        self.dim >> (level + 1)
+    }
+
+    fn validate_polar_coords(&self, p: &PolarCoords) -> Result<()> {
+        if p.dim != self.dim {
+            return Err(TurboQuantError::DimensionMismatch {
+                expected: self.dim,
+                got: p.dim,
+            });
+        }
+        if !p.radius.is_finite() || p.radius < 0.0 {
+            return Err(TurboQuantError::InvalidValue {
+                context: "polar radius".into(),
+                value: p.radius,
+            });
+        }
+        if p.angles.len() != self.num_levels {
+            return Err(TurboQuantError::LengthMismatch {
+                context: "polar angle levels".into(),
+                expected: self.num_levels,
+                got: p.angles.len(),
+            });
+        }
+
+        for (level, angles) in p.angles.iter().enumerate() {
+            let expected = self.expected_angle_count(level);
+            if angles.len() != expected {
+                return Err(TurboQuantError::LengthMismatch {
+                    context: format!("polar angles at level {level}"),
+                    expected,
+                    got: angles.len(),
+                });
+            }
+            validate_finite_vector(angles, "polar angle")?;
+        }
+
+        Ok(())
+    }
+
+    fn validate_quantized(&self, q: &PolarQuantized) -> Result<()> {
+        if q.dim != self.dim {
+            return Err(TurboQuantError::DimensionMismatch {
+                expected: self.dim,
+                got: q.dim,
+            });
+        }
+        if q.bit_width != self.bit_width {
+            return Err(TurboQuantError::BitWidthMismatch {
+                expected: self.bit_width,
+                got: q.bit_width,
+            });
+        }
+        if q.num_levels != self.num_levels {
+            return Err(TurboQuantError::LengthMismatch {
+                context: "polar quantization level count".into(),
+                expected: self.num_levels,
+                got: q.num_levels,
+            });
+        }
+        if q.angle_indices.len() != self.num_levels {
+            return Err(TurboQuantError::LengthMismatch {
+                context: "polar angle index levels".into(),
+                expected: self.num_levels,
+                got: q.angle_indices.len(),
+            });
+        }
+
+        let radius_quantizer = ScalarQuantizer::from_codebook(self.radius_codebook.clone());
+        radius_quantizer.validate_indices(&[q.radius_idx])?;
+
+        for (level, indices) in q.angle_indices.iter().enumerate() {
+            let expected = self.expected_angle_count(level);
+            if indices.len() != expected {
+                return Err(TurboQuantError::LengthMismatch {
+                    context: format!("polar angle indices at level {level}"),
+                    expected,
+                    got: indices.len(),
+                });
+            }
+
+            let quantizer = ScalarQuantizer::from_codebook(self.codebooks[level].clone());
+            quantizer.validate_indices(indices)?;
+        }
+
+        Ok(())
+    }
+
     /// Create a PolarQuant for dimension `dim`.
     ///
     /// # Arguments
@@ -175,6 +265,7 @@ impl PolarQuant {
                 got: x.len(),
             });
         }
+        validate_finite_vector(x, "PolarQuant input")?;
 
         // Apply preconditioner
         let x_pre = self.precondition(x);
@@ -212,12 +303,7 @@ impl PolarQuant {
 
     /// Reconstruct a Cartesian vector from its polar coordinates.
     pub fn from_polar(&self, p: &PolarCoords) -> Result<Vec<f64>> {
-        if p.dim != self.dim {
-            return Err(TurboQuantError::DimensionMismatch {
-                expected: self.dim,
-                got: p.dim,
-            });
-        }
+        self.validate_polar_coords(p)?;
 
         // Start from the single radius and reconstruct level by level
         let mut current = vec![p.radius];
@@ -271,12 +357,7 @@ impl PolarQuant {
 
     /// Dequantize from the polar quantized representation.
     pub fn dequantize(&self, q: &PolarQuantized) -> Result<Vec<f64>> {
-        if q.dim != self.dim {
-            return Err(TurboQuantError::DimensionMismatch {
-                expected: self.dim,
-                got: q.dim,
-            });
-        }
+        self.validate_quantized(q)?;
 
         // Dequantize radius
         let radius = self.radius_codebook.dequantize_scalar(q.radius_idx);
@@ -401,5 +482,19 @@ mod tests {
         let q = pq.quantize(&x).unwrap();
         let ratio = q.compression_ratio();
         assert!(ratio > 1.0, "compression ratio should be > 1: {}", ratio);
+    }
+
+    #[test]
+    fn test_from_polar_rejects_missing_levels() {
+        let pq = PolarQuant::new(8, 42, 4).unwrap();
+        let coords = PolarCoords {
+            radius: 1.0,
+            angles: vec![vec![0.0; 4], vec![0.0; 2]],
+            dim: 8,
+        };
+        assert!(matches!(
+            pq.from_polar(&coords),
+            Err(TurboQuantError::LengthMismatch { .. })
+        ));
     }
 }

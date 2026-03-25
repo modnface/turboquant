@@ -41,6 +41,14 @@ impl BitPackedVector {
         let mask = (1u16 << bit_width) - 1;
 
         for (i, &idx) in indices.iter().enumerate() {
+            if (idx as u16) > mask {
+                return Err(TurboQuantError::InvalidQuantizationIndex {
+                    index: idx,
+                    max: mask as u8,
+                    bit_width,
+                });
+            }
+
             let val = (idx as u16) & mask;
             let bit_offset = i * bit_width as usize;
             let byte_idx = bit_offset / 8;
@@ -282,11 +290,8 @@ mod tests {
     }
 
     #[test]
-    fn test_pack_masks_overflow() {
-        // If an index exceeds bit_width, it should be masked
+    fn test_pack_rejects_overflow() {
         let indices = vec![255u8]; // 8-bit max, but packing at 4 bits
-        let packed = BitPackedVector::pack(&indices, 4).unwrap();
-        let unpacked = packed.unpack();
-        assert_eq!(unpacked, vec![15]); // 255 & 0xF = 15
+        assert!(BitPackedVector::pack(&indices, 4).is_err());
     }
 }

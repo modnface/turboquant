@@ -7,6 +7,7 @@ use crate::batch::{
 use crate::error::{Result, TurboQuantError};
 use crate::turboquant_mse::TurboQuantMSE;
 use crate::turboquant_prod::TurboQuantProd;
+use crate::utils::{validate_finite_vector, validate_unit_vector};
 
 /// Quantization strategy for the KV cache.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -139,6 +140,38 @@ pub struct QuantizedKVCache {
 }
 
 impl QuantizedKVCache {
+    fn validate_append_inputs(&self, keys: &[Vec<f64>], values: &[Vec<f64>]) -> Result<()> {
+        if keys.len() != values.len() {
+            return Err(TurboQuantError::LengthMismatch {
+                context: "KV cache append key/value count".into(),
+                expected: keys.len(),
+                got: values.len(),
+            });
+        }
+
+        for key in keys {
+            if key.len() != self.config.dim {
+                return Err(TurboQuantError::DimensionMismatch {
+                    expected: self.config.dim,
+                    got: key.len(),
+                });
+            }
+            validate_unit_vector(key, "KV cache key")?;
+        }
+
+        for value in values {
+            if value.len() != self.config.dim {
+                return Err(TurboQuantError::DimensionMismatch {
+                    expected: self.config.dim,
+                    got: value.len(),
+                });
+            }
+            validate_unit_vector(value, "KV cache value")?;
+        }
+
+        Ok(())
+    }
+
     /// Create a new quantized KV cache.
     ///
     /// # Arguments
@@ -178,48 +211,51 @@ impl QuantizedKVCache {
     /// the same length and matching dimension. Only the new vectors are
     /// quantized — previously cached data is not re-processed (O(new), not O(total)).
     pub fn append(&mut self, keys: &[Vec<f64>], values: &[Vec<f64>]) -> Result<()> {
-        if keys.len() != values.len() {
-            return Err(TurboQuantError::DimensionMismatch {
-                expected: keys.len(),
-                got: values.len(),
-            });
-        }
         if keys.is_empty() {
             return Ok(());
         }
-
-        self.num_tokens += keys.len();
+        self.validate_append_inputs(keys, values)?;
 
         // Quantize only the new keys and extend the existing batch
-        match self.config.key_strategy {
+        let new_keys = match self.config.key_strategy {
             QuantStrategy::MSE => {
                 let kq = self.key_quantizer_mse.as_ref().ok_or_else(|| {
                     TurboQuantError::Internal("MSE key quantizer not initialized".into())
                 })?;
-                let new_batch = batch_quantize_mse(kq, keys)?;
-                match &mut self.keys {
-                    Some(QuantizedKeys::MSE(existing)) => existing.extend(&new_batch)?,
-                    _ => self.keys = Some(QuantizedKeys::MSE(new_batch)),
-                }
+                QuantizedKeys::MSE(batch_quantize_mse(kq, keys)?)
             }
             QuantStrategy::Prod => {
                 let kq = self.key_quantizer_prod.as_ref().ok_or_else(|| {
                     TurboQuantError::Internal("Prod key quantizer not initialized".into())
                 })?;
-                let new_batch = batch_quantize_prod(kq, keys)?;
-                match &mut self.keys {
-                    Some(QuantizedKeys::Prod(existing)) => existing.extend(&new_batch)?,
-                    _ => self.keys = Some(QuantizedKeys::Prod(new_batch)),
-                }
+                QuantizedKeys::Prod(batch_quantize_prod(kq, keys)?)
             }
-        }
+        };
 
         // Quantize only the new values and extend
         let new_vbatch = batch_quantize_mse(&self.value_quantizer, values)?;
+
+        match (&mut self.keys, new_keys) {
+            (Some(QuantizedKeys::MSE(existing)), QuantizedKeys::MSE(new_batch)) => {
+                existing.extend(&new_batch)?;
+            }
+            (Some(QuantizedKeys::Prod(existing)), QuantizedKeys::Prod(new_batch)) => {
+                existing.extend(&new_batch)?;
+            }
+            (None, new_batch) => self.keys = Some(new_batch),
+            (Some(_), _) => {
+                return Err(TurboQuantError::Internal(
+                    "key cache state does not match configured quantization strategy".into(),
+                ));
+            }
+        }
+
         match &mut self.values {
             Some(existing) => existing.extend(&new_vbatch)?,
             None => self.values = Some(new_vbatch),
         }
+
+        self.num_tokens += keys.len();
 
         // Evict oldest tokens if over capacity
         self.evict_if_needed();
@@ -287,6 +323,7 @@ impl QuantizedKVCache {
                 got: query.len(),
             });
         }
+        validate_finite_vector(query, "KV cache query")?;
 
         if self.num_tokens == 0 {
             return Ok(Vec::new());
@@ -334,9 +371,22 @@ impl QuantizedKVCache {
         if self.num_tokens == 0 {
             return Ok(vec![0.0; self.config.dim]);
         }
+        if !temperature.is_finite() {
+            return Err(TurboQuantError::InvalidValue {
+                context: "attention temperature".into(),
+                value: temperature,
+            });
+        }
 
         let scores = self.attention_scores(query)?;
         let values = self.reconstruct_values()?;
+        if scores.len() != values.len() {
+            return Err(TurboQuantError::LengthMismatch {
+                context: "attention score/value count".into(),
+                expected: scores.len(),
+                got: values.len(),
+            });
+        }
 
         // Apply temperature scaling
         let temp = if temperature <= 0.0 {
@@ -518,11 +568,43 @@ impl MultiHeadKVCache {
     /// `keys[h]` and `values[h]` are the new key/value vectors for head `h`.
     /// All heads must receive the same number of new tokens.
     pub fn append_all(&mut self, keys: &[Vec<Vec<f64>>], values: &[Vec<Vec<f64>>]) -> Result<()> {
-        if keys.len() != self.config.num_heads || values.len() != self.config.num_heads {
-            return Err(TurboQuantError::DimensionMismatch {
+        if keys.len() != self.config.num_heads {
+            return Err(TurboQuantError::LengthMismatch {
+                context: "multi-head key head count".into(),
                 expected: self.config.num_heads,
                 got: keys.len(),
             });
+        }
+        if values.len() != self.config.num_heads {
+            return Err(TurboQuantError::LengthMismatch {
+                context: "multi-head value head count".into(),
+                expected: self.config.num_heads,
+                got: values.len(),
+            });
+        }
+
+        let expected_tokens = keys.first().map_or(0, |head_keys| head_keys.len());
+        for (head_index, head_keys) in keys.iter().enumerate() {
+            if head_keys.len() != expected_tokens {
+                return Err(TurboQuantError::LengthMismatch {
+                    context: format!("multi-head key token count for head {head_index}"),
+                    expected: expected_tokens,
+                    got: head_keys.len(),
+                });
+            }
+        }
+        for (head_index, head_values) in values.iter().enumerate() {
+            if head_values.len() != expected_tokens {
+                return Err(TurboQuantError::LengthMismatch {
+                    context: format!("multi-head value token count for head {head_index}"),
+                    expected: expected_tokens,
+                    got: head_values.len(),
+                });
+            }
+        }
+
+        for (head_index, head) in self.heads.iter().enumerate() {
+            head.validate_append_inputs(&keys[head_index], &values[head_index])?;
         }
 
         for (h, head) in self.heads.iter_mut().enumerate() {
@@ -579,7 +661,8 @@ impl MultiHeadKVCache {
     /// This is the standard multi-head attention concatenation step.
     pub fn concat_outputs(&self, outputs: &[Vec<f64>]) -> Result<Vec<f64>> {
         if outputs.len() != self.config.num_heads {
-            return Err(TurboQuantError::DimensionMismatch {
+            return Err(TurboQuantError::LengthMismatch {
+                context: "multi-head output count".into(),
                 expected: self.config.num_heads,
                 got: outputs.len(),
             });
@@ -587,7 +670,14 @@ impl MultiHeadKVCache {
 
         let total_dim = self.config.num_heads * self.config.head_config.dim;
         let mut concatenated = Vec::with_capacity(total_dim);
-        for output in outputs {
+        for (head_index, output) in outputs.iter().enumerate() {
+            if output.len() != self.config.head_config.dim {
+                return Err(TurboQuantError::LengthMismatch {
+                    context: format!("output dimension for head {head_index}"),
+                    expected: self.config.head_config.dim,
+                    got: output.len(),
+                });
+            }
             concatenated.extend_from_slice(output);
         }
         Ok(concatenated)
@@ -1285,6 +1375,26 @@ mod tests {
     }
 
     #[test]
+    fn test_append_is_transactional_on_value_failure() {
+        let config = KVCacheConfig::new(8).with_key_strategy(QuantStrategy::MSE);
+        let mut cache = QuantizedKVCache::new(config).unwrap();
+
+        let keys = random_unit_vectors(8, 2, 1);
+        let mut values = random_unit_vectors(8, 2, 2);
+        values[1][0] = 10.0;
+
+        assert!(matches!(
+            cache.append(&keys, &values),
+            Err(TurboQuantError::NotUnitVector(_))
+        ));
+        assert_eq!(cache.num_tokens(), 0);
+        assert!(cache
+            .attention_scores(&random_unit_vectors(8, 1, 3)[0])
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
     fn test_multi_head_head_count_mismatch() {
         let config = MultiHeadConfig::new(
             2,
@@ -1300,6 +1410,24 @@ mod tests {
             .map(|h| random_unit_vectors(32, 2, 10 + h as u64))
             .collect();
         assert!(cache.append_all(&keys, &vals).is_err());
+    }
+
+    #[test]
+    fn test_multi_head_requires_matching_token_counts() {
+        let config = MultiHeadConfig::new(
+            2,
+            KVCacheConfig::new(32).with_key_strategy(QuantStrategy::MSE),
+        );
+        let mut cache = MultiHeadKVCache::new(config).unwrap();
+
+        let keys = vec![random_unit_vectors(32, 2, 1), random_unit_vectors(32, 3, 2)];
+        let values = vec![random_unit_vectors(32, 2, 3), random_unit_vectors(32, 3, 4)];
+
+        assert!(matches!(
+            cache.append_all(&keys, &values),
+            Err(TurboQuantError::LengthMismatch { .. })
+        ));
+        assert_eq!(cache.num_tokens(), 0);
     }
 
     #[test]

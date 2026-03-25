@@ -4,6 +4,7 @@ use crate::codebook::{generate_codebook, Codebook};
 use crate::error::{Result, TurboQuantError};
 use crate::rotation::RandomRotation;
 use crate::scalar_quant::ScalarQuantizer;
+use crate::utils::validate_unit_vector;
 
 /// A quantized vector holding per-coordinate indices and metadata.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -49,6 +50,47 @@ pub struct TurboQuantMSE {
 }
 
 impl TurboQuantMSE {
+    fn validate_quantized(&self, q: &QuantizedVector) -> Result<()> {
+        if q.dim != self.dim {
+            return Err(TurboQuantError::DimensionMismatch {
+                expected: self.dim,
+                got: q.dim,
+            });
+        }
+        if q.bit_width != self.bit_width {
+            return Err(TurboQuantError::BitWidthMismatch {
+                expected: self.bit_width,
+                got: q.bit_width,
+            });
+        }
+        if q.indices.len() != self.dim {
+            return Err(TurboQuantError::LengthMismatch {
+                context: "TurboQuantMSE quantized vector indices".into(),
+                expected: self.dim,
+                got: q.indices.len(),
+            });
+        }
+
+        self.quantizer.validate_indices(&q.indices)
+    }
+
+    pub(crate) fn dequantize_parts(
+        &self,
+        indices: &[u8],
+        bit_width: u8,
+        dim: usize,
+    ) -> Result<Vec<f64>> {
+        let q = QuantizedVector {
+            indices: indices.to_vec(),
+            bit_width,
+            dim,
+        };
+        self.validate_quantized(&q)?;
+
+        let y_approx = self.quantizer.dequantize_batch(indices);
+        self.rotation.rotate_inverse(&y_approx)
+    }
+
     /// Create a new TurboQuant MSE quantizer.
     ///
     /// # Arguments
@@ -100,6 +142,7 @@ impl TurboQuantMSE {
                 got: x.len(),
             });
         }
+        validate_unit_vector(x, "TurboQuantMSE input")?;
 
         // Step 1: Rotate
         let y = self.rotation.rotate(x)?;
@@ -120,18 +163,7 @@ impl TurboQuantMSE {
     ///   1. For each idx_j: ỹ_j = c_{idx_j}  (centroid lookup)
     ///   2. x̃ = Πᵀ · ỹ  (inverse rotation)
     pub fn dequantize(&self, q: &QuantizedVector) -> Result<Vec<f64>> {
-        if q.dim != self.dim {
-            return Err(TurboQuantError::DimensionMismatch {
-                expected: self.dim,
-                got: q.dim,
-            });
-        }
-
-        // Step 1: Centroid lookup
-        let y_approx = self.quantizer.dequantize_batch(&q.indices);
-
-        // Step 2: Inverse rotation
-        self.rotation.rotate_inverse(&y_approx)
+        self.dequantize_parts(&q.indices, q.bit_width, q.dim)
     }
 
     /// Theoretical MSE distortion bound from the TurboQuant paper.
@@ -271,5 +303,29 @@ mod tests {
     fn test_invalid_bit_width() {
         assert!(TurboQuantMSE::new(64, 0, 1).is_err());
         assert!(TurboQuantMSE::new(64, 9, 1).is_err());
+    }
+
+    #[test]
+    fn test_quantize_rejects_non_unit_vector() {
+        let tq = TurboQuantMSE::new(8, 4, 1).unwrap();
+        let x = vec![1.0; 8];
+        assert!(matches!(
+            tq.quantize(&x),
+            Err(TurboQuantError::NotUnitVector(_))
+        ));
+    }
+
+    #[test]
+    fn test_dequantize_rejects_invalid_index() {
+        let tq = TurboQuantMSE::new(8, 2, 1).unwrap();
+        let q = QuantizedVector {
+            indices: vec![4; 8],
+            bit_width: 2,
+            dim: 8,
+        };
+        assert!(matches!(
+            tq.dequantize(&q),
+            Err(TurboQuantError::InvalidQuantizationIndex { .. })
+        ));
     }
 }

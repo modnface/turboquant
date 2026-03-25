@@ -72,7 +72,10 @@ impl BatchQuantizedMSE {
             });
         }
         if self.bit_width != other.bit_width {
-            return Err(TurboQuantError::InvalidBitWidth(other.bit_width));
+            return Err(TurboQuantError::BitWidthMismatch {
+                expected: self.bit_width,
+                got: other.bit_width,
+            });
         }
         self.packed_indices.extend_from_slice(&other.packed_indices);
         Ok(())
@@ -141,7 +144,10 @@ impl BatchQuantizedProd {
             });
         }
         if self.bit_width != other.bit_width {
-            return Err(TurboQuantError::InvalidBitWidth(other.bit_width));
+            return Err(TurboQuantError::BitWidthMismatch {
+                expected: self.bit_width,
+                got: other.bit_width,
+            });
         }
         self.packed_mse_indices
             .extend_from_slice(&other.packed_mse_indices);
@@ -614,28 +620,32 @@ mod tests {
 
     #[test]
     fn test_batch_mse_extend_bit_width_mismatch() {
-        let vecs = random_unit_vectors(64, 3, 1);
-
-        let tq4 = TurboQuantMSE::new(64, 4, 1).unwrap();
-        let mut batch4 = batch_quantize_mse(&tq4, &vecs).unwrap();
-
         let tq2 = TurboQuantMSE::new(64, 2, 1).unwrap();
-        let batch2 = batch_quantize_mse(&tq2, &vecs).unwrap();
+        let tq4 = TurboQuantMSE::new(64, 4, 1).unwrap();
+        let vecs = random_unit_vectors(64, 2, 1);
 
-        assert!(batch4.extend(&batch2).is_err());
+        let mut batch2 = batch_quantize_mse(&tq2, &vecs).unwrap();
+        let batch4 = batch_quantize_mse(&tq4, &vecs).unwrap();
+
+        assert!(matches!(
+            batch2.extend(&batch4),
+            Err(TurboQuantError::BitWidthMismatch { .. })
+        ));
     }
 
     #[test]
     fn test_batch_prod_extend_bit_width_mismatch() {
-        let vecs = random_unit_vectors(64, 3, 1);
-
-        let tq4 = TurboQuantProd::new(64, 4, 1).unwrap();
-        let mut batch4 = batch_quantize_prod(&tq4, &vecs).unwrap();
-
         let tq3 = TurboQuantProd::new(64, 3, 1).unwrap();
-        let batch3 = batch_quantize_prod(&tq3, &vecs).unwrap();
+        let tq4 = TurboQuantProd::new(64, 4, 1).unwrap();
+        let vecs = random_unit_vectors(64, 2, 1);
 
-        assert!(batch4.extend(&batch3).is_err());
+        let mut batch3 = batch_quantize_prod(&tq3, &vecs).unwrap();
+        let batch4 = batch_quantize_prod(&tq4, &vecs).unwrap();
+
+        assert!(matches!(
+            batch3.extend(&batch4),
+            Err(TurboQuantError::BitWidthMismatch { .. })
+        ));
     }
 
     #[test]
@@ -651,7 +661,6 @@ mod tests {
         batch1.extend(&batch2).unwrap();
         assert_eq!(batch1.len(), 8);
 
-        // Verify all vectors can be dequantized
         let recon = batch_dequantize_mse(&tq, &batch1).unwrap();
         assert_eq!(recon.len(), 8);
     }

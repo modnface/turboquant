@@ -4,7 +4,7 @@ use rand_distr::{Distribution, Normal};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, TurboQuantError};
-use crate::utils::norm;
+use crate::utils::{norm, validate_finite_vector};
 
 /// Quantized Johnson-Lindenstrauss (QJL) transform output.
 ///
@@ -53,6 +53,87 @@ pub struct QJL {
 }
 
 impl QJL {
+    fn validate_quantized(&self, q: &QJLQuantized) -> Result<()> {
+        if q.dim != self.dim {
+            return Err(TurboQuantError::DimensionMismatch {
+                expected: self.dim,
+                got: q.dim,
+            });
+        }
+        if q.signs.len() != self.dim {
+            return Err(TurboQuantError::LengthMismatch {
+                context: "QJL sign sketch".into(),
+                expected: self.dim,
+                got: q.signs.len(),
+            });
+        }
+        if !q.residual_norm.is_finite() || q.residual_norm < 0.0 {
+            return Err(TurboQuantError::InvalidValue {
+                context: "QJL residual norm".into(),
+                value: q.residual_norm,
+            });
+        }
+
+        Ok(())
+    }
+
+    pub(crate) fn dequantize_parts(
+        &self,
+        signs: &[bool],
+        residual_norm: f64,
+        dim: usize,
+    ) -> Result<Vec<f64>> {
+        let q = QJLQuantized {
+            signs: signs.to_vec(),
+            residual_norm,
+            dim,
+        };
+        self.validate_quantized(&q)?;
+
+        let zv = DVector::from_iterator(
+            self.dim,
+            signs.iter().copied().map(|s| if s { 1.0 } else { -1.0 }),
+        );
+        let recon = &self.projection_t * zv;
+
+        let scale = residual_norm * (std::f64::consts::PI / 2.0).sqrt() / self.dim as f64;
+        Ok(recon.iter().map(|&v| v * scale).collect())
+    }
+
+    pub(crate) fn estimate_inner_product_parts(
+        &self,
+        signs: &[bool],
+        residual_norm: f64,
+        dim: usize,
+        y: &[f64],
+    ) -> Result<f64> {
+        if y.len() != self.dim {
+            return Err(TurboQuantError::DimensionMismatch {
+                expected: self.dim,
+                got: y.len(),
+            });
+        }
+        validate_finite_vector(y, "QJL query")?;
+
+        let q = QJLQuantized {
+            signs: signs.to_vec(),
+            residual_norm,
+            dim,
+        };
+        self.validate_quantized(&q)?;
+
+        let yv = DVector::from_vec(y.to_vec());
+        let sy = &self.projection * yv;
+        let dot: f64 = signs
+            .iter()
+            .zip(sy.iter())
+            .map(|(&sign, syi)| if sign { *syi } else { -*syi })
+            .sum();
+
+        let scale = residual_norm * (std::f64::consts::PI / 2.0).sqrt() / self.dim as f64;
+        Ok(scale * dot)
+    }
+
     /// Create a new QJL sketcher for dimension `dim`.
     ///
     /// The projection matrix S has i.i.d. N(0,1) entries (not normalized;
@@ -87,6 +168,7 @@ impl QJL {
                 got: x.len(),
             });
         }
+        validate_finite_vector(x, "QJL input")?;
 
         let xv = DVector::from_vec(x.to_vec());
         let sx = &self.projection * xv;
@@ -111,24 +193,7 @@ impl QJL {
     /// This is not a perfect reconstruction but provides an approximation
     /// useful for inner product estimation.
     pub fn dequantize(&self, q: &QJLQuantized) -> Result<Vec<f64>> {
-        if q.dim != self.dim {
-            return Err(TurboQuantError::DimensionMismatch {
-                expected: self.dim,
-                got: q.dim,
-            });
-        }
-
-        let z: Vec<f64> = q
-            .signs
-            .iter()
-            .map(|&s| if s { 1.0 } else { -1.0 })
-            .collect();
-        let zv = DVector::from_vec(z);
-        let recon = &self.projection_t * zv;
-
-        let scale = q.residual_norm * (std::f64::consts::PI / 2.0).sqrt() / self.dim as f64;
-        let result: Vec<f64> = recon.iter().map(|&v| v * scale).collect();
-        Ok(result)
+        self.dequantize_parts(&q.signs, q.residual_norm, q.dim)
     }
 
     /// Estimate ⟨x, y⟩ from the QJL sketch of x and query vector y.
@@ -138,35 +203,7 @@ impl QJL {
     ///
     /// For unit vectors this is unbiased: E[estimate] = ⟨x, y⟩.
     pub fn estimate_inner_product(&self, q: &QJLQuantized, y: &[f64]) -> Result<f64> {
-        if y.len() != self.dim {
-            return Err(TurboQuantError::DimensionMismatch {
-                expected: self.dim,
-                got: y.len(),
-            });
-        }
-        if q.dim != self.dim {
-            return Err(TurboQuantError::DimensionMismatch {
-                expected: self.dim,
-                got: q.dim,
-            });
-        }
-
-        // Compute S·y
-        let yv = DVector::from_vec(y.to_vec());
-        let sy = &self.projection * yv;
-
-        // z_j = sign bit: +1 or -1
-        let z: Vec<f64> = q
-            .signs
-            .iter()
-            .map(|&s| if s { 1.0 } else { -1.0 })
-            .collect();
-
-        // ⟨z, S·y⟩
-        let dot: f64 = z.iter().zip(sy.iter()).map(|(zi, syi)| zi * syi).sum();
-
-        let scale = q.residual_norm * (std::f64::consts::PI / 2.0).sqrt() / self.dim as f64;
-        Ok(scale * dot)
+        self.estimate_inner_product_parts(&q.signs, q.residual_norm, q.dim, y)
     }
 
     /// Access the projection matrix (for internal use by TurboQuantProd).
@@ -289,5 +326,19 @@ mod tests {
         let q = qjl.quantize(&x).unwrap();
         // 64 sign bits + 32 bits for norm
         assert_eq!(q.bits(), 96);
+    }
+
+    #[test]
+    fn test_dequantize_rejects_wrong_sign_count() {
+        let qjl = QJL::new(8, 1).unwrap();
+        let q = QJLQuantized {
+            signs: vec![true; 7],
+            residual_norm: 1.0,
+            dim: 8,
+        };
+        assert!(matches!(
+            qjl.dequantize(&q),
+            Err(TurboQuantError::LengthMismatch { .. })
+        ));
     }
 }

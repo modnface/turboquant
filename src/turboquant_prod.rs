@@ -1,9 +1,9 @@
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, TurboQuantError};
-use crate::qjl::{QJLQuantized, QJL};
+use crate::qjl::QJL;
 use crate::turboquant_mse::TurboQuantMSE;
-use crate::utils::{inner_product, norm};
+use crate::utils::{inner_product, norm, validate_unit_vector};
 
 /// Two-stage quantized representation for inner-product-optimal TurboQuant.
 ///
@@ -62,6 +62,43 @@ pub struct TurboQuantProd {
 }
 
 impl TurboQuantProd {
+    fn validate_quantized(&self, q: &ProdQuantized) -> Result<()> {
+        if q.dim != self.dim {
+            return Err(TurboQuantError::DimensionMismatch {
+                expected: self.dim,
+                got: q.dim,
+            });
+        }
+        if q.bit_width != self.bit_width {
+            return Err(TurboQuantError::BitWidthMismatch {
+                expected: self.bit_width,
+                got: q.bit_width,
+            });
+        }
+        if q.mse_indices.len() != self.dim {
+            return Err(TurboQuantError::LengthMismatch {
+                context: "TurboQuantProd MSE indices".into(),
+                expected: self.dim,
+                got: q.mse_indices.len(),
+            });
+        }
+        if q.qjl_signs.len() != self.dim {
+            return Err(TurboQuantError::LengthMismatch {
+                context: "TurboQuantProd QJL signs".into(),
+                expected: self.dim,
+                got: q.qjl_signs.len(),
+            });
+        }
+        if !q.residual_norm.is_finite() || q.residual_norm < 0.0 {
+            return Err(TurboQuantError::InvalidValue {
+                context: "TurboQuantProd residual norm".into(),
+                value: q.residual_norm,
+            });
+        }
+
+        Ok(())
+    }
+
     /// Create a new TurboQuant inner-product-optimal quantizer.
     ///
     /// # Arguments
@@ -104,6 +141,7 @@ impl TurboQuantProd {
                 got: x.len(),
             });
         }
+        validate_unit_vector(x, "TurboQuantProd input")?;
 
         // Stage 1: MSE quantization
         let q_mse = self.mse_stage.quantize(x)?;
@@ -136,29 +174,14 @@ impl TurboQuantProd {
     ///   2. x̃_qjl = γ · √(π/2) / d · Sᵀ · z  (QJL reconstruction of residual)
     ///   3. Return x̃_mse + x̃_qjl
     pub fn dequantize(&self, q: &ProdQuantized) -> Result<Vec<f64>> {
-        if q.dim != self.dim {
-            return Err(TurboQuantError::DimensionMismatch {
-                expected: self.dim,
-                got: q.dim,
-            });
-        }
+        self.validate_quantized(q)?;
 
-        // Stage 1 reconstruction
-        use crate::turboquant_mse::QuantizedVector;
-        let qv = QuantizedVector {
-            indices: q.mse_indices.clone(),
-            bit_width: q.bit_width - 1,
-            dim: q.dim,
-        };
-        let x_mse = self.mse_stage.dequantize(&qv)?;
-
-        // Stage 2 reconstruction (QJL residual)
-        let qjl_q = QJLQuantized {
-            signs: q.qjl_signs.clone(),
-            residual_norm: q.residual_norm,
-            dim: q.dim,
-        };
-        let x_qjl = self.qjl_stage.dequantize(&qjl_q)?;
+        let x_mse = self
+            .mse_stage
+            .dequantize_parts(&q.mse_indices, q.bit_width - 1, q.dim)?;
+        let x_qjl = self
+            .qjl_stage
+            .dequantize_parts(&q.qjl_signs, q.residual_norm, q.dim)?;
 
         // Combine
         let result: Vec<f64> = x_mse.iter().zip(x_qjl.iter()).map(|(a, b)| a + b).collect();
@@ -178,24 +201,16 @@ impl TurboQuantProd {
                 got: y.len(),
             });
         }
+        self.validate_quantized(q)?;
 
-        // Term 1: ⟨x̃_mse, y⟩
-        use crate::turboquant_mse::QuantizedVector;
-        let qv = QuantizedVector {
-            indices: q.mse_indices.clone(),
-            bit_width: q.bit_width - 1,
-            dim: q.dim,
-        };
-        let x_mse = self.mse_stage.dequantize(&qv)?;
+        let x_mse = self
+            .mse_stage
+            .dequantize_parts(&q.mse_indices, q.bit_width - 1, q.dim)?;
         let ip_mse = inner_product(&x_mse, y);
 
-        // Term 2: QJL residual inner product estimate
-        let qjl_q = QJLQuantized {
-            signs: q.qjl_signs.clone(),
-            residual_norm: q.residual_norm,
-            dim: q.dim,
-        };
-        let ip_qjl = self.qjl_stage.estimate_inner_product(&qjl_q, y)?;
+        let ip_qjl =
+            self.qjl_stage
+                .estimate_inner_product_parts(&q.qjl_signs, q.residual_norm, q.dim, y)?;
 
         Ok(ip_mse + ip_qjl)
     }
@@ -343,5 +358,31 @@ mod tests {
             "Prod IP error too large: {}",
             avg_prod_err
         );
+    }
+
+    #[test]
+    fn test_quantize_rejects_non_unit_vector() {
+        let tq = TurboQuantProd::new(8, 3, 1).unwrap();
+        let x = vec![1.0; 8];
+        assert!(matches!(
+            tq.quantize(&x),
+            Err(TurboQuantError::NotUnitVector(_))
+        ));
+    }
+
+    #[test]
+    fn test_dequantize_rejects_wrong_sign_count() {
+        let tq = TurboQuantProd::new(8, 3, 1).unwrap();
+        let q = ProdQuantized {
+            mse_indices: vec![0; 8],
+            qjl_signs: vec![true; 7],
+            residual_norm: 0.1,
+            bit_width: 3,
+            dim: 8,
+        };
+        assert!(matches!(
+            tq.dequantize(&q),
+            Err(TurboQuantError::LengthMismatch { .. })
+        ));
     }
 }

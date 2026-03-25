@@ -1,30 +1,31 @@
 # TurboQuant
 
-Rust implementation of Google's [TurboQuant](https://arxiv.org/abs/2504.19874) algorithm for near-optimal LLM KV cache vector quantization.
+TurboQuant is a Rust library for experimenting with near-optimal vector quantization for normalized vectors, with a focus on LLM KV-cache compression research.
 
-3-bit quantization. 6x memory reduction. Zero accuracy loss. No training required.
+## Status
 
-## What is TurboQuant?
+As of 2026-03-25, this project is **alpha**. It is suitable for research, benchmarking, and integration prototypes on normalized vectors. It is not yet suitable for production LLM serving paths that require SIMD/GPU acceleration, sub-quadratic memory use, or compatibility guarantees for long-term serialized artifacts.
 
-TurboQuant compresses the key-value cache in LLM inference with provably near-optimal distortion. The core insight: a random orthogonal rotation transforms structured vectors into approximately i.i.d. Beta-distributed coordinates, enabling near-optimal scalar quantization on each coordinate independently.
+Breaking changes in the next release: none planned, but pre-1.0 API and serialization details should still be treated as unstable.
 
-**Two-stage pipeline:**
-1. **Stage 1 (b-1 bits):** Random rotation + Lloyd-Max scalar quantization (MSE-optimal)
-2. **Stage 2 (1 bit):** [QJL](https://arxiv.org/abs/2406.03482) residual correction — a 1-bit sign sketch that eliminates bias in attention score estimation
+## Why This Exists
 
-This (b-1)+1 bit split is theoretically optimal. At 3 bits total, TurboQuant achieves near-lossless KV cache compression on downstream tasks including [LongBench](https://github.com/THUDM/LongBench), Needle-in-a-Haystack, [ZeroSCROLLS](https://www.zero.scrolls-benchmark.com/), [RULER](https://github.com/hsiehjackson/RULER), and [L-Eval](https://github.com/OpenLMLab/LEval), evaluated on Llama-3.1-8B-Instruct, Gemma, and Mistral models.
+This crate packages the core TurboQuant building blocks in one place:
 
-See also: [PolarQuant](https://arxiv.org/abs/2502.02617) — a hierarchical polar-coordinate quantizer included in this library.
+- `TurboQuantMSE` for reconstruction-oriented quantization.
+- `TurboQuantProd` for inner-product estimation with a QJL residual sketch.
+- `PolarQuant` as an alternative hierarchical quantizer.
+- Batch and KV-cache helpers for testing realistic attention workflows.
 
-## Features
+The repository is designed to be readable and reproducible first. The examples and benchmarks are meant to help validate algorithmic behavior, not to claim production serving performance.
 
-- **TurboQuantMSE** — MSE-optimal: random rotation + Lloyd-Max scalar quantization
-- **TurboQuantProd** — Inner-product-optimal: two-stage (MSE + QJL residual correction)
-- **PolarQuant** — Hierarchical polar-coordinate quantizer
-- **QJL** — Quantized Johnson-Lindenstrauss 1-bit sketch
-- **Batch quantization** with bit-packed storage
-- **Quantized KV cache** — single-head and multi-head
-- Pure Rust. No Python. No training.
+## Who This Is For
+
+- Rust developers experimenting with LLM KV-cache compression.
+- Researchers who want a standalone implementation of the TurboQuant and QJL ideas.
+- Contributors working on quantization accuracy, storage layout, or cache integration.
+
+Deployment context: this repository is primarily a Rust library with example binaries. It is not a network service and does not include a production deployment target.
 
 ## Quick Start
 
@@ -39,219 +40,190 @@ use turboquant::utils::normalize;
 let dim = 128;
 let bit_width = 4;
 
-let tq = TurboQuantMSE::new(dim, bit_width, 42).unwrap();
-
+let tq = TurboQuantMSE::new(dim, bit_width, 42)?;
 let raw: Vec<f64> = (0..dim).map(|i| i as f64).collect();
-let x = normalize(&raw).unwrap();
+let x = normalize(&raw)?;
 
-let q = tq.quantize(&x).unwrap();
-let x_approx = tq.dequantize(&q).unwrap();
-
-println!("{}x compression, MSE={:.6}", q.compression_ratio(), tq.actual_mse(&x).unwrap());
-```
-
-## API
-
-### TurboQuantMSE
-
-```rust
-let tq = TurboQuantMSE::new(dim, bit_width, seed)?;
-let q = tq.quantize(&x)?;            // -> QuantizedVector
-let x_approx = tq.dequantize(&q)?;   // -> Vec<f64>
-let bound = tq.distortion_bound();    // √3·π/2 / 4^b
-```
-
-### TurboQuantProd
-
-```rust
-let tq = TurboQuantProd::new(dim, bit_width, seed)?; // bit_width ≥ 2
 let q = tq.quantize(&x)?;
-let est_ip = tq.estimate_inner_product(&q, &query)?;  // no full reconstruction needed
 let x_approx = tq.dequantize(&q)?;
+
+println!(
+    "compression={:.1}x mse={:.6}",
+    q.compression_ratio(),
+    tq.actual_mse(&x)?
+);
+# Ok::<(), turboquant::TurboQuantError>(())
 ```
 
-### QJL
+## Core Workflows
+
+### MSE-Oriented Quantization
 
 ```rust
-let qjl = QJL::new(dim, seed)?;
-let q = qjl.quantize(&x)?;                          // sign(S·x), 1 bit per coordinate
-let est = qjl.estimate_inner_product(&q, &y)?;       // ⟨x, y⟩ estimate
+use turboquant::TurboQuantMSE;
+use turboquant::utils::normalize;
+
+let dim = 128;
+let tq = TurboQuantMSE::new(dim, 4, 42)?;
+let x = normalize(&vec![1.0; dim])?;
+
+let q = tq.quantize(&x)?;
+let x_approx = tq.dequantize(&q)?;
+let bound = tq.distortion_bound();
+# let _ = (x_approx, bound);
+# Ok::<(), turboquant::TurboQuantError>(())
 ```
 
-### PolarQuant
+### Inner-Product Estimation
 
 ```rust
-let pq = PolarQuant::new(dim, seed, bit_width)?;     // dim must be power of 2
-let q = pq.quantize(&x)?;
-let x_approx = pq.dequantize(&q)?;
+use turboquant::TurboQuantProd;
+use turboquant::utils::normalize;
+
+let dim = 128;
+let tq = TurboQuantProd::new(dim, 3, 42)?;
+let x = normalize(&vec![1.0; dim])?;
+let query = normalize(&vec![0.5; dim])?;
+
+let q = tq.quantize(&x)?;
+let estimate = tq.estimate_inner_product(&q, &query)?;
+# let _ = estimate;
+# Ok::<(), turboquant::TurboQuantError>(())
 ```
 
 ### Quantized KV Cache
 
 ```rust
-use turboquant::kv_cache::{KVCacheConfig, QuantizedKVCache, QuantStrategy};
+use turboquant::kv_cache::{KVCacheConfig, QuantStrategy, QuantizedKVCache};
+use turboquant::utils::normalize;
 
-let config = KVCacheConfig::new(128)
+let dim = 64;
+let config = KVCacheConfig::new(dim)
     .with_key_bits(4)
     .with_value_bits(4)
-    .with_key_strategy(QuantStrategy::Prod);
+    .with_key_strategy(QuantStrategy::Prod)
+    .with_max_tokens(128);
 
 let mut cache = QuantizedKVCache::new(config)?;
+let keys = vec![normalize(&vec![1.0; dim])?];
+let values = vec![normalize(&vec![1.0; dim])?];
+let query = normalize(&vec![1.0; dim])?;
+
 cache.append(&keys, &values)?;
 let scores = cache.attention_scores(&query)?;
+# let _ = scores;
+# Ok::<(), turboquant::TurboQuantError>(())
 ```
 
-## Benchmarks
+## Input Contract
 
-Run with `cargo run --release --example benchmark`.
+`TurboQuantMSE`, `TurboQuantProd`, and the KV-cache helpers all operate on **unit-norm, finite vectors**. Call `turboquant::utils::normalize` before quantizing unless you already guarantee that invariant upstream.
 
-All numbers from this implementation on random unit vectors (reproducible, seed=42).
+Additional constraints:
 
-### Distortion vs Bit Width
+- `TurboQuantProd::new` requires `bit_width >= 2`.
+- `PolarQuant::new` requires `dim` to be a power of two.
+- `QJL` accepts general finite vectors, not only unit vectors.
+- Multi-head cache appends require every head to receive the same number of new tokens.
 
-MSE reconstruction error (lower is better). All values well below theoretical bound.
-
-| dim | 2-bit MSE | 3-bit MSE | 4-bit MSE | Compression |
-|-----|-----------|-----------|-----------|-------------|
-| 64  | 1.77e-3   | 5.29e-4   | 1.44e-4   | 16x / 10.7x / 8x |
-| 128 | 9.11e-4   | 2.65e-4   | 7.08e-5   | 16x / 10.7x / 8x |
-| 256 | 4.59e-4   | 1.36e-4   | 3.73e-5   | 16x / 10.7x / 8x |
-| 512 | 2.31e-4   | 6.77e-5   | 1.85e-5   | 16x / 10.7x / 8x |
-
-MSE scales as O(1/d) — higher dimensions get better quantization, as predicted by theory.
-
-### Inner Product Estimation Error
-
-TurboQuantProd absolute error (lower is better):
-
-| dim | 3-bit avg |err| | 4-bit avg |err| | 3-bit max |err| | 4-bit max |err| |
-|-----|-------------------|-------------------|-------------------|-------------------|
-| 64  | 0.0438            | 0.0242            | 0.1373            | 0.0769            |
-| 128 | 0.0275            | 0.0166            | 0.1161            | 0.0434            |
-| 256 | 0.0214            | 0.0133            | 0.0590            | 0.0326            |
-
-### Recall@k — Approximate Nearest Neighbor Search
-
-Mirrors the [GloVe vector search benchmark](https://nlp.stanford.edu/projects/glove/) from the paper. 500 database vectors, 50 queries, dim=128.
-
-| Method | Bits | R@1 | R@5 | R@10 |
-|--------|------|-----|-----|------|
-| TurboQuantMSE | 2 | 0.54 | 0.62 | 0.65 |
-| TurboQuantMSE | 3 | 0.82 | 0.78 | 0.79 |
-| TurboQuantMSE | 4 | 0.88 | 0.86 | 0.90 |
-| TurboQuantProd | 3 | 0.46 | 0.56 | 0.61 |
-| TurboQuantProd | 4 | 0.70 | 0.77 | 0.78 |
-| PolarQuant | 4 | 0.52 | 0.59 | 0.66 |
-| PolarQuant | 8 | 0.94 | 0.97 | 0.98 |
-
-### Throughput
-
-dim=128, release build:
-
-| Method | Bits | Vectors/sec |
-|--------|------|-------------|
-| TurboQuantMSE | 2 | ~190k |
-| TurboQuantMSE | 4 | ~144k |
-| TurboQuantProd | 3 | ~70k |
-| TurboQuantProd | 4 | ~69k |
-| PolarQuant | 4 | ~100k |
-| PolarQuant | 8 | ~78k |
-
-### KV Cache
-
-| Config | Tokens | Compression | Append Rate | Query Latency |
-|--------|--------|-------------|-------------|---------------|
-| 1 head, dim=128, 4-bit MSE | 320 | 8.0x | ~60k tok/s | 1.3ms |
-| 8 heads, dim=64, 4-bit Prod | 32 | 7.5x | — | 0.9ms |
-
-## Algorithm
-
-### Stage 1: TurboQuantMSE
-
-```
-y = Π · x           # random orthogonal rotation
-q_j = argmin_k |y_j - c_k|   # Lloyd-Max scalar quantization
-x̃ = Πᵀ · ỹ         # inverse rotation
-```
-
-The rotation makes coordinates approximately i.i.d. Beta((d-1)/2, (d-1)/2) on [-1, 1].
-Lloyd-Max is optimal for this distribution. For d ≥ 50, Beta ≈ N(0, 1/d).
-
-**Distortion bound:** Δ_MSE(b) = √3·π/2 · (1/4)^b
-
-### Stage 2: QJL Residual Correction
-
-```
-r = x - x̃_mse       # residual from Stage 1
-q = sign(S · r)      # 1-bit sign quantization, S ~ N(0,1)^{d×d}
-```
-
-**Combined estimator:**
-```
-⟨x, y⟩ ≈ ⟨x̃_mse, y⟩ + γ·√(π/2)/d · ⟨q, S·y⟩
-```
-
-where γ = ‖r‖₂. This is an unbiased estimator of ⟨x, y⟩.
-
-**Distortion bound:** Δ_IP(b, ‖y‖) = √3·π²·‖y‖² / (d · 4^b)
-
-### PolarQuant
-
-Recursive polar decomposition with log₂(d) levels. Each level converts pairs (x_{2j}, x_{2j+1}) → (r_j, θ_j). Dimension must be power of 2.
+Malformed quantized payloads are validated before dequantization or score estimation and return typed errors instead of silently truncating or panicking.
 
 ## Architecture
 
-```
-src/
-├── lib.rs              # Public API, re-exports
-├── error.rs            # TurboQuantError enum
-├── utils.rs            # norm, normalize, inner_product, beta_pdf
-├── rotation.rs         # RandomRotation (QR of Gaussian matrix)
-├── codebook.rs         # Lloyd-Max codebook for Beta/Gaussian
-├── scalar_quant.rs     # ScalarQuantizer wrapping Codebook
-├── turboquant_mse.rs   # Stage 1: rotation + scalar quantization
-├── qjl.rs              # QJL 1-bit sketch
-├── turboquant_prod.rs  # Two-stage IP-optimal quantizer
-├── polar.rs            # PolarQuant
-├── batch.rs            # Batch quantization, bit-packed storage
-├── bitpack.rs          # Bit-packing utilities
-└── kv_cache.rs         # Quantized KV cache (single + multi-head)
+See [ARCHITECTURE.md](ARCHITECTURE.md) for the module map, invariants, error-handling rules, and the library runbook.
+
+At a high level:
+
+```text
+normalized input
+  -> random rotation + scalar codebook       (TurboQuantMSE)
+  -> MSE reconstruction + QJL residual       (TurboQuantProd)
+  -> packed batch storage                    (batch, bitpack)
+  -> single-head / multi-head KV cache       (kv_cache)
 ```
 
-## Examples
+## Examples And Benchmarks
 
 ```bash
-cargo run --example basic_quantize    # MSE + inner product demo
-cargo run --example kv_cache          # KV cache compression
-cargo run --release --example benchmark  # Full benchmark suite
+cargo run --example basic_quantize
+cargo run --example kv_cache
+cargo run --release --example benchmark
 ```
+
+The benchmark example measures reconstruction error, inner-product error, recall@k, throughput, and KV-cache behavior on seeded random inputs. Treat those results as implementation-specific measurements, not as a general production claim.
 
 ## Development
 
 ```bash
-cargo test                    # 146 unit + 8 integration + 3 doc tests
-cargo clippy -- -D warnings   # lint (zero warnings required)
-cargo fmt                     # format
+cargo fmt -- --check
+cargo clippy -- -D warnings
+cargo test
+cargo llvm-cov --workspace --summary-only
+cargo audit
+cargo run --example basic_quantize
+cargo run --release --example benchmark -- --quick --json
 ```
 
-## Status
+CI runs formatting, clippy, tests, docs, line-coverage enforcement, dependency audit, and a quick structured benchmark smoke pass on every push and pull request.
 
-**v0.1.0** — All core algorithms implemented and tested (157 tests). Research and experimentation ready.
+## Roadmap
 
-**Limitations:**
-- O(d²) memory for rotation and QJL matrices
-- No SIMD/GPU acceleration
-- PolarQuant requires power-of-2 dimensions
-- Single-threaded
+### Milestone 1: Adapter Hardening
+
+Exit criteria:
+
+- All public quantized payloads reject malformed lengths and invalid indices.
+- KV-cache append paths remain transactional on failure.
+- README, architecture docs, and agent context stay in sync with the code.
+
+### Milestone 2: Performance Baseline
+
+Exit criteria:
+
+- Benchmarks are reproducible and documented for the main quantizers.
+- Hot paths are profiled and obvious allocation waste is removed.
+- A stable measurement story exists for regression tracking.
+
+### Milestone 3: Serving-Focused Integration
+
+Exit criteria:
+
+- Memory and throughput constraints are documented against realistic workloads.
+- SIMD and/or accelerator-backed paths exist for the main quantizers.
+- The KV-cache API is validated against real model integration code.
+
+## Known Limitations
+
+- Random rotations and QJL sketches currently use dense `d x d` matrices, so memory is `O(d^2)`.
+- The crate is single-threaded.
+- There is no SIMD or GPU acceleration.
+- `PolarQuant` is included as an experimental alternative and is less mature than the TurboQuant paths.
+- The library currently assumes normalized keys and values; it does not learn or infer scaling.
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md). The most important local checks are:
+
+```bash
+cargo fmt -- --check
+cargo clippy -- -D warnings
+cargo test
+```
+
+User-visible changes should also update [CHANGELOG.md](CHANGELOG.md).
+
+## Help
+
+- Bug reports and feature requests: <https://github.com/abdelstark/turboquant/issues>
+- Architecture and invariants: [ARCHITECTURE.md](ARCHITECTURE.md)
+- Changelog: [CHANGELOG.md](CHANGELOG.md)
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT. See [LICENSE](LICENSE).
 
 ## References
 
-1. **TurboQuant** — Zandieh, Mirrokni. [*TurboQuant: A Near-Optimal Vector Quantizer for LLM KV Cache*](https://arxiv.org/abs/2504.19874). ICLR 2026.
-2. **QJL** — [*Quantized Johnson-Lindenstrauss Transform*](https://arxiv.org/abs/2406.03482). AISTATS 2026.
-3. **PolarQuant** — [*PolarQuant: Polar Coordinate Quantization for KV Caches*](https://arxiv.org/abs/2502.02617).
-4. **Lloyd-Max** — Lloyd (1982), Max (1960). Optimal scalar quantizer design.
-5. **Google Research Blog** — [*TurboQuant: Redefining AI Efficiency with Extreme Compression*](https://research.google/blog/turboquant-redefining-ai-efficiency-with-extreme-compression/).
+1. Zandieh, Mirrokni. [*TurboQuant: A Near-Optimal Vector Quantizer for LLM KV Cache*](https://arxiv.org/abs/2504.19874).
+2. [*Quantized Johnson-Lindenstrauss Transform*](https://arxiv.org/abs/2406.03482).
+3. [*PolarQuant: Polar Coordinate Quantization for KV Caches*](https://arxiv.org/abs/2502.02617).

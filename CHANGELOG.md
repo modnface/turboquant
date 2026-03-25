@@ -5,6 +5,28 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- Added checked low-level scalar and codebook APIs that reject non-finite values and invalid indices.
+- Added a structured benchmark report generator with `--quick` and `--json` modes for reproducible baseline measurements.
+- Added CI jobs for line coverage enforcement, dependency auditing, and benchmark smoke reporting.
+
+### Fixed
+
+- Rejected out-of-range packed quantization indices instead of silently masking them.
+- Made KV-cache append operations transactional so failed appends do not leave partial state behind.
+- Validated malformed quantized payload lengths, sign counts, and index ranges before dequantization.
+- Rejected incompatible batch extensions that mixed different bit widths.
+- Enforced matching token counts across heads in multi-head KV-cache append operations.
+
+### Documentation
+
+- Rewrote the README to document project status, input contracts, roadmap, limitations, and support channels.
+- Added an architecture and runbook document for contributors and operators.
+- Refreshed agent guidance to match the current repository, command set, and CI quality gates.
+
 ## [0.1.0] - 2026-03-25
 
 Initial release of TurboQuant — a Rust implementation of Google's TurboQuant algorithm

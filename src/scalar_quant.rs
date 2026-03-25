@@ -21,9 +21,19 @@ impl ScalarQuantizer {
         self.codebook.quantize_scalar(value)
     }
 
+    /// Checked variant of [`ScalarQuantizer::quantize_scalar`].
+    pub fn checked_quantize_scalar(&self, value: f64) -> Result<u8> {
+        self.codebook.checked_quantize_scalar(value)
+    }
+
     /// Dequantize a codebook index back to its centroid value.
     pub fn dequantize_scalar(&self, index: u8) -> f64 {
         self.codebook.dequantize_scalar(index)
+    }
+
+    /// Checked variant of [`ScalarQuantizer::dequantize_scalar`].
+    pub fn checked_dequantize_scalar(&self, index: u8) -> Result<f64> {
+        self.codebook.checked_dequantize_scalar(index)
     }
 
     /// Quantize a batch of values to their indices.
@@ -58,9 +68,11 @@ impl ScalarQuantizer {
         let max_idx = self.codebook.num_levels() as u8 - 1;
         for &idx in indices {
             if idx > max_idx {
-                return Err(TurboQuantError::CodebookNotInitialized(
-                    self.codebook.bit_width,
-                ));
+                return Err(TurboQuantError::InvalidQuantizationIndex {
+                    index: idx,
+                    max: max_idx,
+                    bit_width: self.codebook.bit_width,
+                });
             }
         }
         Ok(())
@@ -126,5 +138,19 @@ mod tests {
             mse4,
             mse2
         );
+    }
+
+    #[test]
+    fn test_checked_scalar_methods() {
+        let sq = make_quantizer(64, 2);
+        assert!(sq.checked_quantize_scalar(0.0).is_ok());
+        assert!(matches!(
+            sq.checked_quantize_scalar(f64::NAN),
+            Err(TurboQuantError::InvalidValue { .. })
+        ));
+        assert!(matches!(
+            sq.checked_dequantize_scalar(4),
+            Err(TurboQuantError::InvalidQuantizationIndex { .. })
+        ));
     }
 }
