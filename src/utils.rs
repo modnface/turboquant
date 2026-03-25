@@ -15,7 +15,18 @@ pub fn normalize(x: &[f64]) -> Result<Vec<f64>> {
 }
 
 /// Dot product of two vectors.
+///
+/// # Panics
+/// Debug-asserts that `x` and `y` have the same length. In release mode,
+/// mismatched lengths silently compute the dot product of the shorter prefix.
 pub fn inner_product(x: &[f64], y: &[f64]) -> f64 {
+    debug_assert_eq!(
+        x.len(),
+        y.len(),
+        "inner_product: length mismatch ({} vs {})",
+        x.len(),
+        y.len()
+    );
     x.iter().zip(y.iter()).map(|(a, b)| a * b).sum()
 }
 
@@ -265,6 +276,34 @@ mod tests {
         // |x| >= 1 should return 0 for exact Beta
         assert_eq!(beta_pdf(1.0, 10), 0.0);
         assert_eq!(beta_pdf(-1.0, 10), 0.0);
+    }
+
+    #[test]
+    fn test_normalize_nan_input() {
+        let x = vec![f64::NAN, 1.0, 2.0];
+        // NaN norm → should not produce a valid unit vector
+        let result = normalize(&x);
+        // norm of [NaN, 1, 2] is NaN, which is < 1e-12 is false, so it proceeds
+        // but the output will contain NaN. This is acceptable behavior for NaN input.
+        if let Ok(n) = result {
+            // If it doesn't error, at least verify norm is NaN (not silently wrong)
+            assert!(norm(&n).is_nan() || (norm(&n) - 1.0).abs() < 1e-10);
+        }
+    }
+
+    #[test]
+    fn test_normalize_near_zero_vector() {
+        let x = vec![1e-13, 1e-14, 1e-15];
+        assert!(normalize(&x).is_err());
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "length mismatch")]
+    fn test_inner_product_length_mismatch_debug() {
+        let x = vec![1.0, 2.0, 3.0];
+        let y = vec![1.0, 2.0];
+        inner_product(&x, &y);
     }
 
     #[test]

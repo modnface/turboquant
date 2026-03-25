@@ -5,7 +5,7 @@ use crate::error::{Result, TurboQuantError};
 
 /// A scalar quantizer backed by a Lloyd-Max codebook optimized for the
 /// coordinate distribution of unit-sphere vectors.
-#[derive(Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct ScalarQuantizer {
     pub codebook: Codebook,
 }
@@ -37,7 +37,12 @@ impl ScalarQuantizer {
     }
 
     /// Compute mean squared error of quantization over a batch.
+    ///
+    /// Returns 0.0 for empty input.
     pub fn mse(&self, values: &[f64]) -> f64 {
+        if values.is_empty() {
+            return 0.0;
+        }
         let indices = self.quantize_batch(values);
         let recon = self.dequantize_batch(&indices);
         let sq_err: f64 = values
@@ -102,6 +107,12 @@ mod tests {
         // 2-bit → max index is 3
         assert!(sq.validate_indices(&[0, 1, 2, 3]).is_ok());
         assert!(sq.validate_indices(&[4]).is_err());
+    }
+
+    #[test]
+    fn test_mse_empty_input() {
+        let sq = make_quantizer(64, 2);
+        assert_eq!(sq.mse(&[]), 0.0);
     }
 
     #[test]

@@ -193,7 +193,7 @@ pub fn batch_dequantize_mse(
     for i in 0..batch.len() {
         let indices = batch
             .unpack_indices(i)
-            .ok_or(TurboQuantError::InvalidDimension(i))?;
+            .ok_or_else(|| TurboQuantError::Internal(format!("batch index {} out of range", i)))?;
         let qv = crate::turboquant_mse::QuantizedVector {
             indices,
             bit_width: batch.bit_width,

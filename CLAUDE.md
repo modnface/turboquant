@@ -31,10 +31,16 @@ src/
 ├── turboquant_mse.rs    # Stage 1: rotation + scalar quantization (MSE-optimal) [agent: modify]
 ├── qjl.rs               # 1-bit Quantized Johnson-Lindenstrauss sketch [agent: modify]
 ├── turboquant_prod.rs   # Two-stage IP-optimal (MSE + QJL residual) [agent: modify]
-└── polar.rs             # Hierarchical polar-coordinate quantizer [agent: modify]
+├── polar.rs             # Hierarchical polar-coordinate quantizer [agent: modify]
+├── batch.rs             # Batch quantization with bit-packed storage [agent: modify]
+├── bitpack.rs           # Bit-packing for quantization indices and signs [agent: modify]
+└── kv_cache.rs          # Quantized KV cache (single + multi-head) [agent: modify]
 examples/
 ├── basic_quantize.rs    # MSE + inner product estimation demo [agent: modify]
-└── kv_cache.rs          # KV cache compression simulation [agent: modify]
+├── kv_cache.rs          # KV cache compression simulation [agent: modify]
+└── benchmark.rs         # Throughput and accuracy benchmarks [agent: modify]
+tests/
+└── serde_roundtrip.rs   # Serialization roundtrip integration tests [agent: modify]
 Cargo.toml               # Package manifest [agent: modify with care]
 Cargo.lock               # Dependency lock [agent: READ ONLY — auto-generated]
 PLAN.md                  # Architecture & algorithm reference [agent: READ ONLY]
@@ -49,7 +55,7 @@ PLAN.md                  # Architecture & algorithm reference [agent: READ ONLY]
 | Build (debug)    | `cargo build`                        | Fast compile, no optimizations  |
 | Build (release)  | `cargo build --release`              | Optimized, use for benchmarks   |
 | Run CLI          | `cargo run`                          | Demos MSE + Prod quantizers     |
-| Test (all)       | `cargo test`                         | 33 unit tests + 1 doc test, ~5s |
+| Test (all)       | `cargo test`                         | 89 unit + 6 integration + 3 doc tests |
 | Test (module)    | `cargo test codebook`                | Filter by module/test name      |
 | Check            | `cargo check`                        | Type-check without codegen      |
 | Clippy           | `cargo clippy -- -D warnings`        | Lint — treat warnings as errors |
@@ -57,6 +63,7 @@ PLAN.md                  # Architecture & algorithm reference [agent: READ ONLY]
 | Format (check)   | `cargo fmt -- --check`               | CI-safe format check            |
 | Example          | `cargo run --example basic_quantize` | MSE + IP demo                   |
 | Example          | `cargo run --example kv_cache`       | KV cache compression demo       |
+| Example          | `cargo run --example benchmark`      | Throughput & accuracy benchmarks |
 | Doc              | `cargo doc --open`                   | Generate and open docs          |
 
 </commands>
