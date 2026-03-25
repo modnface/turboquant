@@ -360,4 +360,45 @@ mod tests {
     fn test_invalid_dim_not_power_of_2() {
         assert!(PolarQuant::new(10, 1, 2).is_err());
     }
+
+    #[test]
+    fn test_invalid_dim_zero() {
+        assert!(PolarQuant::new(0, 1, 2).is_err());
+    }
+
+    #[test]
+    fn test_invalid_bit_width() {
+        assert!(PolarQuant::new(8, 1, 0).is_err());
+        assert!(PolarQuant::new(8, 1, 9).is_err());
+    }
+
+    #[test]
+    fn test_dequantize_dimension_mismatch() {
+        let pq = PolarQuant::new(8, 42, 4).unwrap();
+        let bad_q = PolarQuantized {
+            radius_idx: 0,
+            angle_indices: vec![vec![0; 8], vec![0; 4], vec![0; 2]],
+            bit_width: 4,
+            dim: 16, // wrong dim
+            num_levels: 4,
+        };
+        assert!(pq.dequantize(&bad_q).is_err());
+    }
+
+    #[test]
+    fn test_to_polar_dimension_mismatch() {
+        let pq = PolarQuant::new(8, 42, 4).unwrap();
+        let bad_x = vec![1.0; 16]; // wrong dim
+        assert!(pq.to_polar(&bad_x).is_err());
+    }
+
+    #[test]
+    fn test_polar_compression_ratio() {
+        let dim = 16;
+        let pq = PolarQuant::new(dim, 42, 4).unwrap();
+        let x = random_vector(dim, 1);
+        let q = pq.quantize(&x).unwrap();
+        let ratio = q.compression_ratio();
+        assert!(ratio > 1.0, "compression ratio should be > 1: {}", ratio);
+    }
 }

@@ -55,7 +55,7 @@ PLAN.md                  # Architecture & algorithm reference [agent: READ ONLY]
 | Build (debug)    | `cargo build`                        | Fast compile, no optimizations  |
 | Build (release)  | `cargo build --release`              | Optimized, use for benchmarks   |
 | Run CLI          | `cargo run`                          | Demos MSE + Prod quantizers     |
-| Test (all)       | `cargo test`                         | 89 unit + 6 integration + 3 doc tests |
+| Test (all)       | `cargo test`                         | 141 unit + 6 integration + 3 doc tests |
 | Test (module)    | `cargo test codebook`                | Filter by module/test name      |
 | Check            | `cargo check`                        | Type-check without codegen      |
 | Clippy           | `cargo clippy -- -D warnings`        | Lint — treat warnings as errors |

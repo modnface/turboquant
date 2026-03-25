@@ -229,14 +229,14 @@ cargo run --release --example benchmark  # Full benchmark suite
 ## Development
 
 ```bash
-cargo test                    # 98 unit + 6 integration + 3 doc tests
+cargo test                    # 141 unit + 6 integration + 3 doc tests
 cargo clippy -- -D warnings   # lint (zero warnings required)
 cargo fmt                     # format
 ```
 
 ## Status
 
-**v0.1.0** — All core algorithms implemented and tested (107 tests). Research and experimentation ready.
+**v0.1.0** — All core algorithms implemented and tested (150 tests). Research and experimentation ready.
 
 **Limitations:**
 - O(d²) memory for rotation and QJL matrices

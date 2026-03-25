@@ -265,6 +265,48 @@ mod tests {
     }
 
     #[test]
+    fn test_dimension_mismatch_quantize() {
+        let tq = TurboQuantProd::new(64, 3, 1).unwrap();
+        let x = vec![0.0; 128]; // wrong dim
+        assert!(tq.quantize(&x).is_err());
+    }
+
+    #[test]
+    fn test_dimension_mismatch_estimate_ip() {
+        let tq = TurboQuantProd::new(64, 3, 1).unwrap();
+        let x = random_unit_vector(64, 1);
+        let q = tq.quantize(&x).unwrap();
+        let bad_y = vec![0.0; 128];
+        assert!(tq.estimate_inner_product(&q, &bad_y).is_err());
+    }
+
+    #[test]
+    fn test_distortion_bound() {
+        let tq = TurboQuantProd::new(128, 4, 1).unwrap();
+        let bound = tq.distortion_bound(1.0);
+        assert!(bound > 0.0 && bound < 1.0, "bound={}", bound);
+        // Bound should scale with y_norm²
+        let bound2 = tq.distortion_bound(2.0);
+        assert!(
+            (bound2 / bound - 4.0).abs() < 1e-10,
+            "bound should scale as y_norm²"
+        );
+    }
+
+    #[test]
+    fn test_dequantize_dimension_mismatch() {
+        let tq = TurboQuantProd::new(64, 3, 1).unwrap();
+        let bad_q = ProdQuantized {
+            mse_indices: vec![0; 128],
+            qjl_signs: vec![true; 128],
+            residual_norm: 0.1,
+            bit_width: 3,
+            dim: 128,
+        };
+        assert!(tq.dequantize(&bad_q).is_err());
+    }
+
+    #[test]
     fn test_prod_improves_inner_product_estimate() {
         // TurboQuantProd should have better inner product estimates than MSE-only
         let dim = 128;

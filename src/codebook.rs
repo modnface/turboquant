@@ -80,7 +80,7 @@ pub fn generate_codebook(dim: usize, bit_width: u8, iterations: usize) -> Result
             sample_beta_marginal(dim, u)
         })
         .collect();
-    centroids.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    centroids.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
 
     // Lloyd-Max iterations
     for _ in 0..iterations {
@@ -301,5 +301,53 @@ mod tests {
         let mut cache = CodebookCache::new();
         assert!(cache.get_or_generate(0, 2).is_err());
         assert!(cache.get_or_generate(64, 0).is_err());
+    }
+
+    #[test]
+    fn test_codebook_large_dim_gaussian_path() {
+        // dim > 50 uses Gaussian approximation in beta_pdf
+        let cb = generate_codebook(256, 4, 100).unwrap();
+        assert_eq!(cb.centroids.len(), 16);
+        // Centroids should be sorted
+        for w in cb.centroids.windows(2) {
+            assert!(w[0] < w[1], "centroids not sorted: {} >= {}", w[0], w[1]);
+        }
+        // Centroids should be tightly clustered around 0 for large dim
+        for c in &cb.centroids {
+            assert!(c.abs() < 0.5, "centroid {} too far from 0 for dim=256", c);
+        }
+    }
+
+    #[test]
+    fn test_codebook_boundary_midpoints() {
+        let cb = generate_codebook(64, 2, 50).unwrap();
+        // Boundaries should be between adjacent centroids
+        for (i, &b) in cb.boundaries.iter().enumerate() {
+            assert!(
+                b > cb.centroids[i] && b < cb.centroids[i + 1],
+                "boundary {} not between centroids {} and {}",
+                b,
+                cb.centroids[i],
+                cb.centroids[i + 1]
+            );
+        }
+    }
+
+    #[test]
+    fn test_codebook_8bit() {
+        let cb = generate_codebook(128, 8, 50).unwrap();
+        assert_eq!(cb.centroids.len(), 256);
+        assert_eq!(cb.boundaries.len(), 255);
+    }
+
+    #[test]
+    fn test_quantize_extreme_values() {
+        let cb = generate_codebook(64, 4, 50).unwrap();
+        // Very large positive → should map to highest centroid
+        let idx_pos = cb.quantize_scalar(100.0);
+        assert_eq!(idx_pos as usize, cb.centroids.len() - 1);
+        // Very large negative → should map to lowest centroid
+        let idx_neg = cb.quantize_scalar(-100.0);
+        assert_eq!(idx_neg, 0);
     }
 }
