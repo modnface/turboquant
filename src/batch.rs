@@ -71,6 +71,9 @@ impl BatchQuantizedMSE {
                 got: other.dim,
             });
         }
+        if self.bit_width != other.bit_width {
+            return Err(TurboQuantError::InvalidBitWidth(other.bit_width));
+        }
         self.packed_indices.extend_from_slice(&other.packed_indices);
         Ok(())
     }
@@ -136,6 +139,9 @@ impl BatchQuantizedProd {
                 expected: self.dim,
                 got: other.dim,
             });
+        }
+        if self.bit_width != other.bit_width {
+            return Err(TurboQuantError::InvalidBitWidth(other.bit_width));
         }
         self.packed_mse_indices
             .extend_from_slice(&other.packed_mse_indices);
@@ -604,5 +610,59 @@ mod tests {
         assert_eq!(stats.dim, 64);
         assert!(stats.total_bytes > 0);
         assert!(stats.compression_ratio > 1.0);
+    }
+
+    #[test]
+    fn test_batch_mse_extend_bit_width_mismatch() {
+        let vecs = random_unit_vectors(64, 3, 1);
+
+        let tq4 = TurboQuantMSE::new(64, 4, 1).unwrap();
+        let mut batch4 = batch_quantize_mse(&tq4, &vecs).unwrap();
+
+        let tq2 = TurboQuantMSE::new(64, 2, 1).unwrap();
+        let batch2 = batch_quantize_mse(&tq2, &vecs).unwrap();
+
+        assert!(batch4.extend(&batch2).is_err());
+    }
+
+    #[test]
+    fn test_batch_prod_extend_bit_width_mismatch() {
+        let vecs = random_unit_vectors(64, 3, 1);
+
+        let tq4 = TurboQuantProd::new(64, 4, 1).unwrap();
+        let mut batch4 = batch_quantize_prod(&tq4, &vecs).unwrap();
+
+        let tq3 = TurboQuantProd::new(64, 3, 1).unwrap();
+        let batch3 = batch_quantize_prod(&tq3, &vecs).unwrap();
+
+        assert!(batch4.extend(&batch3).is_err());
+    }
+
+    #[test]
+    fn test_batch_mse_extend_same_params() {
+        let dim = 64;
+        let vecs1 = random_unit_vectors(dim, 5, 1);
+        let vecs2 = random_unit_vectors(dim, 3, 2);
+        let tq = TurboQuantMSE::new(dim, 4, 1).unwrap();
+
+        let mut batch1 = batch_quantize_mse(&tq, &vecs1).unwrap();
+        let batch2 = batch_quantize_mse(&tq, &vecs2).unwrap();
+
+        batch1.extend(&batch2).unwrap();
+        assert_eq!(batch1.len(), 8);
+
+        // Verify all vectors can be dequantized
+        let recon = batch_dequantize_mse(&tq, &batch1).unwrap();
+        assert_eq!(recon.len(), 8);
+    }
+
+    #[test]
+    fn test_batch_ip_dim_mismatch() {
+        let vecs = random_unit_vectors(64, 5, 1);
+        let tq = TurboQuantProd::new(64, 3, 1).unwrap();
+        let batch = batch_quantize_prod(&tq, &vecs).unwrap();
+
+        let bad_query = vec![0.0; 32];
+        assert!(batch_estimate_inner_products(&tq, &batch, &bad_query).is_err());
     }
 }

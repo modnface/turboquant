@@ -20,6 +20,7 @@ pub struct PolarCoords {
 
 /// PolarQuant quantized representation.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[must_use]
 pub struct PolarQuantized {
     /// Quantized radius (single value).
     pub radius_idx: u8,

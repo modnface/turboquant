@@ -7,6 +7,7 @@ use crate::scalar_quant::ScalarQuantizer;
 
 /// A quantized vector holding per-coordinate indices and metadata.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[must_use]
 pub struct QuantizedVector {
     /// Codebook index for each coordinate after rotation.
     pub indices: Vec<u8>,

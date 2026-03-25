@@ -6,8 +6,8 @@ TurboQuant: Rust implementation of Google's TurboQuant algorithm for near-optima
 
 | Layer       | Technology | Version | Notes                              |
 |-------------|------------|---------|------------------------------------|
-| Language    | Rust       | 2021 ed | rustc 1.93+                        |
-| Build       | Cargo      | 1.93+   | NEVER use make or custom scripts   |
+| Language    | Rust       | 2021 ed | MSRV 1.86 (see Cargo.toml)         |
+| Build       | Cargo      | 1.86+   | NEVER use make or custom scripts   |
 | Linear alg  | nalgebra   | 0.33    | QR decomposition, matrix ops       |
 | RNG         | rand       | 0.8     | + rand_distr 0.4 for distributions |
 | Errors      | thiserror  | 2       | Derive macro for error enums       |
@@ -55,7 +55,7 @@ PLAN.md                  # Architecture & algorithm reference [agent: READ ONLY]
 | Build (debug)    | `cargo build`                        | Fast compile, no optimizations  |
 | Build (release)  | `cargo build --release`              | Optimized, use for benchmarks   |
 | Run CLI          | `cargo run`                          | Demos MSE + Prod quantizers     |
-| Test (all)       | `cargo test`                         | 141 unit + 6 integration + 3 doc tests |
+| Test (all)       | `cargo test`                         | 146 unit + 8 integration + 3 doc tests |
 | Test (module)    | `cargo test codebook`                | Filter by module/test name      |
 | Check            | `cargo check`                        | Type-check without codegen      |
 | Clippy           | `cargo clippy -- -D warnings`        | Lint — treat warnings as errors |
@@ -122,7 +122,7 @@ Example: `feat(polar): add adaptive bit allocation per level`
 2. Create or modify the relevant module in `src/`
 3. Add public types/functions and re-export from `lib.rs` if part of public API
 4. Write unit tests in a `#[cfg(test)] mod tests` block
-5. Run `cargo test` — all 33+ tests must pass
+5. Run `cargo test` — all 153+ tests must pass
 6. Run `cargo clippy -- -D warnings` — zero warnings
 7. Run `cargo fmt` — auto-format
 8. If adding a new example, add `[[example]]` entry to Cargo.toml

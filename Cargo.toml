@@ -2,8 +2,12 @@
 name = "turboquant"
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.86.0"
 description = "Implementation of Google's TurboQuant algorithm for vector quantization"
 license = "MIT"
+repository = "https://github.com/abdelstark/turboquant"
+keywords = ["quantization", "kv-cache", "llm", "compression", "vector"]
+categories = ["algorithms", "science", "compression"]
 
 [[bin]]
 name = "turboquant"
