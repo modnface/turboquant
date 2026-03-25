@@ -34,6 +34,16 @@ pub enum TurboQuantError {
     Io(String),
     #[error("Trace format error: {0}")]
     TraceFormat(String),
+    #[error("Model config error: {0}")]
+    ModelConfig(String),
+    #[error("Model format error: {0}")]
+    ModelFormat(String),
+    #[error("Tokenizer error: {0}")]
+    Tokenizer(String),
+    #[error("ONNX runtime error: {0}")]
+    Onnx(String),
+    #[error("Unsupported model: {0}")]
+    UnsupportedModel(String),
     #[error("Internal error: {0}")]
     Internal(String),
 }
@@ -107,6 +117,21 @@ mod tests {
 
         let e = TurboQuantError::TraceFormat("missing queries tensor".into());
         assert!(e.to_string().contains("queries"));
+
+        let e = TurboQuantError::ModelConfig("missing config.json".into());
+        assert!(e.to_string().contains("config.json"));
+
+        let e = TurboQuantError::ModelFormat("unexpected cache tensor shape".into());
+        assert!(e.to_string().contains("cache tensor"));
+
+        let e = TurboQuantError::Tokenizer("invalid tokenizer.json".into());
+        assert!(e.to_string().contains("tokenizer"));
+
+        let e = TurboQuantError::Onnx("missing logits output".into());
+        assert!(e.to_string().contains("logits"));
+
+        let e = TurboQuantError::UnsupportedModel("requires unsupported extra input".into());
+        assert!(e.to_string().contains("unsupported"));
 
         let e = TurboQuantError::Internal("test message".into());
         assert!(e.to_string().contains("test message"));

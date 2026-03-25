@@ -39,6 +39,7 @@ pub mod gpu;
 pub mod kv_cache;
 pub mod polar;
 pub mod qjl;
+pub mod real_model;
 pub mod rotation;
 pub mod scalar_quant;
 pub mod trace;
@@ -64,6 +65,10 @@ pub use kv_cache::{
 };
 pub use polar::{PolarQuant, PolarQuantized};
 pub use qjl::{QJLQuantized, QJL};
+pub use real_model::{
+    KvCacheUsage, RealModelGenerationConfig, RealModelQuantizationConfig, RealModelRunner,
+    RealModelTrace, SupportedRealModel,
+};
 pub use rotation::RandomRotation;
 pub use scalar_quant::ScalarQuantizer;
 pub use trace::{KvTrace, TraceMetadata, TraceSample};

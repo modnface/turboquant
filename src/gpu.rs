@@ -197,7 +197,7 @@ impl WgpuMseBatchRunner {
         )
         .matmul(self.rotation_t.clone())
         .reshape([self.dim, 1]);
-        let scores = rotated_hat.matmul(rotated_query).squeeze(1);
+        let scores = rotated_hat.matmul(rotated_query).squeeze::<1>();
         tensor_to_f64_vec(scores)
     }
 
@@ -215,7 +215,7 @@ impl WgpuMseBatchRunner {
             .repeat_dim(1, self.dim);
 
         let counts = rotated.greater_equal(boundaries).int().sum_dim(2);
-        Ok(counts.squeeze(2))
+        Ok(counts.squeeze::<2>())
     }
 
     fn lookup_centroids(&self, indices: IntTensor<2>, batch_len: usize) -> Result<FloatTensor<2>> {

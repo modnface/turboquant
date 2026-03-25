@@ -2,9 +2,13 @@
 
 ## Overview
 
-TurboQuant is a library, not a long-running service. Its “production” surface is the Rust API plus the bundled benchmark/export tooling.
+TurboQuant is a library, not a long-running service. The repository has three evaluation surfaces:
 
-The main data path is:
+- synthetic vector workloads
+- exported per-head trace workloads
+- real end-to-end ONNX decoder workloads via `tract`
+
+The core quantization path is still:
 
 ```text
 finite vector
@@ -15,25 +19,51 @@ finite vector
   -> score / reconstruct on scalar, SIMD, or WGPU paths (backend, gpu)
 ```
 
+The real-model path layers on top of that by normalizing each raw K/V vector, storing its norm separately, quantizing the unit vector, and reconstructing float `past_key_values` tensors for the next tract decode step.
+
 ## Modules
 
 - `turboquant_mse`: stage-1 quantizer for reconstruction quality.
 - `turboquant_prod`: stage-2 composition for inner-product quality.
 - `qjl`: residual sketch and estimators.
 - `batch`: packed batch containers and high-throughput scoring helpers.
-- `kv_cache`: stateful cache wrappers for attention-style workloads.
+- `kv_cache`: stateful quantized cache wrappers for attention-style workloads.
+- `real_model`: tract/tokenizer-based end-to-end ONNX decoder runner.
 - `backend`: scalar/SIMD math kernels.
-- `gpu`: optional Burn/WGPU acceleration for batch operations.
-- `trace`: safetensors trace ingestion for benchmark inputs.
+- `gpu`: optional Burn/WGPU batch acceleration.
+- `trace`: safetensors trace ingestion for exported benchmark inputs.
 - `codebook`, `scalar_quant`, `rotation`, `bitpack`, `utils`: supporting primitives.
+
+## Real-Model Runtime
+
+The real-model runtime expects an exported decoder-only ONNX bundle containing:
+
+- `model.onnx` or `decoder_model_merged.onnx` or `decoder_model.onnx`
+- `tokenizer.json`
+- `config.json`
+
+Common optional inputs supported by the runner:
+
+- `attention_mask`
+- `position_ids`
+- `cache_position`
+- `use_cache_branch`
+
+Required decoder-cache I/O pattern:
+
+- `past_key_values.<layer>.key`
+- `past_key_values.<layer>.value`
+- `present.<layer>.key`
+- `present.<layer>.value`
+- `logits`
 
 ## Key Design Decisions
 
-- Finite, unit-norm vectors are a crate-level contract. The quantizer design and published error bounds assume that input space.
-- `TurboQuantProd` is intentionally built on top of `TurboQuantMSE` plus QJL so reconstruction and inner-product paths share the same stage-1 representation.
-- CPU kernels expose scalar and runtime-dispatched SIMD paths explicitly for benchmarking and reproducibility.
-- The WGPU backend is opt-in and experimental. It accelerates the MSE stage fully and uses CPU QJL correction for the `TurboQuantProd` path.
-- Real-model benchmarking is handled by exporting pre-RoPE Q/K/V tensors so the Rust side stays model-agnostic.
+- Finite, unit-norm vectors remain the crate-level contract for the public quantizer APIs.
+- The real-model path does not weaken that contract. Raw model K/V tensors are normalized per vector and their norms are stored separately.
+- `tract` is the real decoder inference backend because it currently gives the cleanest Rust path for ONNX causal-LM execution with explicit `past_key_values`.
+- Burn/WGPU remains optional and experimental for batch quantization kernels. It is not the primary backend for full decoder inference.
+- Quantized end-to-end evaluation feeds reconstructed float caches back into the decoder. This measures real decode-loop behavior under cache quantization without pretending the ONNX runtime itself performs quantized attention.
 
 ## Invariants
 
@@ -41,17 +71,19 @@ finite vector
 - Quantizer inputs must be finite. Most public quantizer and cache APIs also require unit-norm vectors.
 - Packed batch payloads must have the expected row count, bit width, and packed byte length.
 - Trace query positions must be non-negative and within the available token prefix.
-- Multi-head cache operations require every head to append the same number of new tokens.
+- Real-model ONNX bundles must expose logits plus per-layer past/present key/value tensors.
+- Real-model cache tensors are expected to be float32 and decoder-only.
 
 ## Failure Model
 
-- Invalid user input should return `TurboQuantError`, not silently coerce.
-- Internal invariant failures should be rare and are treated as bugs.
-- There is no network or external service dependency in the library itself. The only external I/O surface is trace loading and the optional Python exporter.
+- Invalid user input returns `TurboQuantError`; the library should not silently coerce malformed data.
+- Unsupported or malformed ONNX bundles fail with typed model/runtime errors.
+- The tiny checked-in ONNX fixture is only a plumbing test. It is not a language-model quality benchmark.
+- There is no service deployment/runtime surface in this repository.
 
 ## Operational Runbook
 
-For a library release candidate:
+For a release candidate:
 
 1. Run `cargo fmt -- --check`.
 2. Run `cargo clippy --all-targets --all-features -- -D warnings`.
@@ -59,15 +91,11 @@ For a library release candidate:
 4. Run `cargo check --examples --all-features`.
 5. Run `cargo llvm-cov --workspace --all-features --summary-only`.
 6. Run `cargo audit`.
-7. Run the quick benchmark on CPU, and on WGPU if the feature is enabled.
-
-For a numerical regression:
-
-1. Reproduce with `examples/benchmark.rs` on a minimal workload.
-2. Compare scalar vs SIMD vs WGPU outputs.
-3. Check whether the failure is in rotation/codebook math, packed batch decoding, or benchmark trace preparation.
-4. Add a regression test before changing the implementation.
+7. Run the synthetic quick benchmark.
+8. Run the real-model quick path on at least one exported lightweight bundle manually.
 
 ## Non-Goals
 
-- This repository does not provide an inference server, deployment manifests, health endpoints, or request tracing. Those concerns belong to downstream systems integrating the library.
+- Production inference serving.
+- Fleet observability, tracing, health checks, or deployment manifests.
+- Claiming that the current tract path is a custom quantized attention runtime.

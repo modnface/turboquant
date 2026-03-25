@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -14,6 +15,10 @@ use turboquant::gpu::WgpuMseBatchRunner;
 use turboquant::polar::PolarQuant;
 #[cfg(feature = "gpu")]
 use turboquant::qjl::QJLQuantized;
+use turboquant::real_model::{
+    RealModelGenerationConfig, RealModelQuantizationConfig, RealModelRunner, RealModelTrace,
+    SupportedRealModel,
+};
 use turboquant::trace::KvTrace;
 use turboquant::turboquant_mse::TurboQuantMSE;
 use turboquant::turboquant_prod::{ProdQuantized, TurboQuantProd};
@@ -22,9 +27,11 @@ use turboquant::TurboQuantError;
 
 #[derive(Parser, Debug)]
 #[command(
-    about = "Benchmark TurboQuant on synthetic long-context workloads and exported real-model KV traces"
+    about = "Benchmark TurboQuant on synthetic workloads, exported traces, and real tract/ONNX decoder runs"
 )]
 struct Args {
+    #[arg(long, value_enum, default_value_t = WorkloadArg::Synthetic)]
+    workload: WorkloadArg,
     #[arg(long)]
     quick: bool,
     #[arg(long)]
@@ -33,12 +40,39 @@ struct Args {
     backend: BackendArg,
     #[arg(long, default_value_t = 4)]
     bits: u8,
+    #[arg(long)]
+    value_bits: Option<u8>,
     #[arg(long, default_value_t = 42)]
     seed: u64,
     #[arg(long)]
     trace: Option<PathBuf>,
     #[arg(long, default_value_t = 0)]
     max_queries: usize,
+    #[arg(long)]
+    real_model_dir: Option<PathBuf>,
+    #[arg(long)]
+    prompt: Option<String>,
+    #[arg(long)]
+    prompts: Option<PathBuf>,
+    #[arg(long, default_value_t = 4)]
+    max_prompts: usize,
+    #[arg(long, default_value_t = 16)]
+    max_new_tokens: usize,
+    #[arg(long, default_value_t = 5)]
+    top_k: usize,
+    #[arg(long, value_enum, default_value_t = RealEvalModeArg::Compare)]
+    real_eval_mode: RealEvalModeArg,
+    #[arg(long, value_enum, default_value_t = KeyStrategyArg::Prod)]
+    real_key_strategy: KeyStrategyArg,
+    #[arg(long)]
+    supported_real_models: bool,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum WorkloadArg {
+    Synthetic,
+    Trace,
+    RealModel,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -60,6 +94,45 @@ impl BackendArg {
     }
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum RealEvalModeArg {
+    Exact,
+    Quantized,
+    Compare,
+}
+
+impl RealEvalModeArg {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Exact => "exact",
+            Self::Quantized => "quantized",
+            Self::Compare => "compare",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum KeyStrategyArg {
+    Mse,
+    Prod,
+}
+
+impl KeyStrategyArg {
+    fn into_quant_strategy(self) -> turboquant::QuantStrategy {
+        match self {
+            Self::Mse => turboquant::QuantStrategy::MSE,
+            Self::Prod => turboquant::QuantStrategy::Prod,
+        }
+    }
+
+    fn algorithm_name(self) -> &'static str {
+        match self {
+            Self::Mse => "TurboQuantMSE",
+            Self::Prod => "TurboQuantProd",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct EvalSample {
     keys: Vec<Vec<f64>>,
@@ -77,37 +150,57 @@ struct EvalWorkload {
     samples: Vec<EvalSample>,
 }
 
+#[derive(Debug, Clone)]
+struct PromptRecord {
+    prompt: String,
+}
+
 #[derive(Debug, Serialize)]
 struct BenchmarkRow {
     workload: String,
     source: String,
     model: Option<String>,
-    algorithm: String,
+    eval_mode: String,
+    algorithm: Option<String>,
     backend: String,
-    bits: u8,
-    dim: usize,
+    bits: Option<u8>,
+    value_bits: Option<u8>,
+    dim: Option<usize>,
     samples: usize,
     tokens: usize,
     queries: usize,
+    generated_tokens: Option<usize>,
     key_mse: Option<f64>,
-    logit_rmse: f64,
-    output_rmse: f64,
-    recall_at_1: f64,
-    recall_at_5: f64,
-    recall_at_10: f64,
-    compressed_bytes: usize,
-    uncompressed_bytes: usize,
-    compression_ratio: f64,
-    quantize_tokens_per_second: f64,
-    query_tokens_per_second: f64,
-    aggregate_score: f64,
+    logit_rmse: Option<f64>,
+    output_rmse: Option<f64>,
+    recall_at_1: Option<f64>,
+    recall_at_5: Option<f64>,
+    recall_at_10: Option<f64>,
+    top_k_agreement: Option<f64>,
+    token_match_rate: Option<f64>,
+    divergence_rate: Option<f64>,
+    mean_first_divergence_step: Option<f64>,
+    cross_entropy_exact: Option<f64>,
+    cross_entropy_quantized: Option<f64>,
+    perplexity_exact: Option<f64>,
+    perplexity_quantized: Option<f64>,
+    exact_latency_seconds: Option<f64>,
+    quantized_latency_seconds: Option<f64>,
+    exact_tokens_per_second: Option<f64>,
+    quantized_tokens_per_second: Option<f64>,
+    kv_memory_exact_bytes: Option<usize>,
+    kv_memory_quantized_bytes: Option<usize>,
+    compressed_bytes: Option<usize>,
+    uncompressed_bytes: Option<usize>,
+    compression_ratio: Option<f64>,
+    quantize_tokens_per_second: Option<f64>,
+    query_tokens_per_second: Option<f64>,
+    aggregate_score: Option<f64>,
 }
 
 #[derive(Debug, Serialize)]
 struct BenchmarkReport {
     mode: String,
-    backend: String,
-    bits: u8,
     rows: Vec<BenchmarkRow>,
 }
 
@@ -203,15 +296,187 @@ impl MetricsAccumulator {
     }
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let args = Args::parse();
-    let backend = args.backend.into_execution_backend();
+#[derive(Default)]
+struct SingleRunAccumulator {
+    samples: usize,
+    prompt_tokens: usize,
+    generated_tokens: usize,
+    latency_seconds: f64,
+    kv_exact_bytes: usize,
+    kv_quantized_bytes: usize,
+    self_cross_entropy_sum: f64,
+    self_cross_entropy_count: usize,
+}
 
-    let mut workloads = synthetic_workloads(args.quick, args.seed);
-    if let Some(path) = &args.trace {
-        workloads.push(load_trace_workload(path)?);
+impl SingleRunAccumulator {
+    fn observe(&mut self, trace: &RealModelTrace) {
+        self.samples += 1;
+        self.prompt_tokens += trace.prompt_tokens.len();
+        self.generated_tokens += trace.generated_tokens.len();
+        self.latency_seconds += trace.prefill_seconds + trace.decode_seconds;
+        self.kv_exact_bytes += trace.kv_cache.exact_bytes;
+        self.kv_quantized_bytes += trace.kv_cache.quantized_bytes.unwrap_or(0);
+        for (logits, token_id) in trace.step_logits.iter().zip(trace.generated_tokens.iter()) {
+            self.self_cross_entropy_sum += negative_log_probability(logits, *token_id as usize);
+            self.self_cross_entropy_count += 1;
+        }
     }
 
+    fn self_cross_entropy(&self) -> Option<f64> {
+        if self.self_cross_entropy_count == 0 {
+            None
+        } else {
+            Some(self.self_cross_entropy_sum / self.self_cross_entropy_count as f64)
+        }
+    }
+}
+
+#[derive(Default)]
+struct ComparisonAccumulator {
+    compared_steps: usize,
+    logit_sq_error_sum: f64,
+    logit_count: usize,
+    top_k_agreement_sum: f64,
+    token_matches: usize,
+    token_positions: usize,
+    divergence_count: usize,
+    divergence_step_sum: f64,
+    reference_cross_entropy_exact_sum: f64,
+    reference_cross_entropy_quantized_sum: f64,
+    reference_cross_entropy_count: usize,
+}
+
+impl ComparisonAccumulator {
+    fn observe(&mut self, exact: &RealModelTrace, quantized: &RealModelTrace, top_k: usize) {
+        let max_tokens = exact
+            .generated_tokens
+            .len()
+            .max(quantized.generated_tokens.len());
+        self.token_positions += max_tokens;
+        let mut divergence = None;
+        for step in 0..max_tokens {
+            let exact_token = exact.generated_tokens.get(step).copied();
+            let quant_token = quantized.generated_tokens.get(step).copied();
+            if exact_token.is_some() && exact_token == quant_token {
+                self.token_matches += 1;
+            } else if divergence.is_none() {
+                divergence = Some(step + 1);
+            }
+        }
+        if let Some(step) = divergence {
+            self.divergence_count += 1;
+            self.divergence_step_sum += step as f64;
+        }
+
+        let shared_steps = exact
+            .step_logits
+            .len()
+            .min(quantized.step_logits.len())
+            .min(exact.generated_tokens.len());
+        for step in 0..shared_steps {
+            let exact_logits = &exact.step_logits[step];
+            let quantized_logits = &quantized.step_logits[step];
+            self.logit_sq_error_sum += exact_logits
+                .iter()
+                .zip(quantized_logits.iter())
+                .map(|(left, right)| {
+                    let delta = *left as f64 - *right as f64;
+                    delta * delta
+                })
+                .sum::<f64>();
+            self.logit_count += exact_logits.len();
+            self.top_k_agreement_sum += top_k_agreement(exact_logits, quantized_logits, top_k);
+            self.reference_cross_entropy_exact_sum +=
+                negative_log_probability(exact_logits, exact.generated_tokens[step] as usize);
+            self.reference_cross_entropy_quantized_sum +=
+                negative_log_probability(quantized_logits, exact.generated_tokens[step] as usize);
+            self.reference_cross_entropy_count += 1;
+            self.compared_steps += 1;
+        }
+    }
+
+    fn logit_rmse(&self) -> Option<f64> {
+        if self.logit_count == 0 {
+            None
+        } else {
+            Some((self.logit_sq_error_sum / self.logit_count as f64).sqrt())
+        }
+    }
+
+    fn top_k_agreement(&self) -> Option<f64> {
+        if self.compared_steps == 0 {
+            None
+        } else {
+            Some(self.top_k_agreement_sum / self.compared_steps as f64)
+        }
+    }
+
+    fn token_match_rate(&self) -> Option<f64> {
+        if self.token_positions == 0 {
+            None
+        } else {
+            Some(self.token_matches as f64 / self.token_positions as f64)
+        }
+    }
+
+    fn divergence_rate(&self) -> Option<f64> {
+        self.token_match_rate().map(|rate| 1.0 - rate)
+    }
+
+    fn mean_first_divergence_step(&self) -> Option<f64> {
+        if self.divergence_count == 0 {
+            None
+        } else {
+            Some(self.divergence_step_sum / self.divergence_count as f64)
+        }
+    }
+
+    fn reference_cross_entropy_exact(&self) -> Option<f64> {
+        if self.reference_cross_entropy_count == 0 {
+            None
+        } else {
+            Some(self.reference_cross_entropy_exact_sum / self.reference_cross_entropy_count as f64)
+        }
+    }
+
+    fn reference_cross_entropy_quantized(&self) -> Option<f64> {
+        if self.reference_cross_entropy_count == 0 {
+            None
+        } else {
+            Some(
+                self.reference_cross_entropy_quantized_sum
+                    / self.reference_cross_entropy_count as f64,
+            )
+        }
+    }
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let args = Args::parse();
+
+    if args.supported_real_models {
+        print_supported_real_models();
+        return Ok(());
+    }
+
+    let report = match args.workload {
+        WorkloadArg::Synthetic => synthetic_report(&args)?,
+        WorkloadArg::Trace => trace_report(&args)?,
+        WorkloadArg::RealModel => real_model_report(&args)?,
+    };
+
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        print_report(&report);
+    }
+
+    Ok(())
+}
+
+fn synthetic_report(args: &Args) -> turboquant::Result<BenchmarkReport> {
+    let backend = args.backend.into_execution_backend();
+    let workloads = synthetic_workloads(args.quick, args.seed);
     let mut rows = Vec::new();
     for workload in &workloads {
         for algorithm in [Algorithm::Mse, Algorithm::Prod, Algorithm::Polar] {
@@ -225,34 +490,418 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             )?);
         }
     }
-
-    let report = BenchmarkReport {
+    Ok(BenchmarkReport {
         mode: if args.quick { "quick" } else { "full" }.to_string(),
-        backend: backend.name().to_string(),
-        bits: args.bits,
         rows,
-    };
+    })
+}
 
-    if args.json {
-        println!("{}", serde_json::to_string_pretty(&report)?);
-    } else {
-        print_report(&report);
+fn trace_report(args: &Args) -> turboquant::Result<BenchmarkReport> {
+    let path = args
+        .trace
+        .as_ref()
+        .ok_or_else(|| TurboQuantError::TraceFormat("trace mode requires --trace <path>".into()))?;
+    let backend = args.backend.into_execution_backend();
+    let workload = load_trace_workload(path)?;
+    let mut rows = Vec::new();
+    for algorithm in [Algorithm::Mse, Algorithm::Prod, Algorithm::Polar] {
+        rows.push(evaluate_workload(
+            &workload,
+            algorithm,
+            backend,
+            args.bits,
+            args.seed,
+            args.max_queries,
+        )?);
+    }
+    Ok(BenchmarkReport {
+        mode: if args.quick { "quick" } else { "full" }.to_string(),
+        rows,
+    })
+}
+
+fn real_model_report(args: &Args) -> turboquant::Result<BenchmarkReport> {
+    let model_dir = args.real_model_dir.as_ref().ok_or_else(|| {
+        TurboQuantError::ModelConfig("real-model mode requires --real-model-dir <dir>".into())
+    })?;
+    if args.prompt.is_some() && args.prompts.is_some() {
+        return Err(TurboQuantError::ModelConfig(
+            "pass either --prompt or --prompts, not both".into(),
+        ));
+    }
+    let prompts = load_prompt_records(args)?;
+    let runner = RealModelRunner::load(model_dir)?;
+    let generation = RealModelGenerationConfig {
+        max_new_tokens: args.max_new_tokens,
+        stop_on_eos: true,
+    };
+    let value_bits = args.value_bits.unwrap_or(args.bits);
+    let quantization = RealModelQuantizationConfig {
+        key_bits: args.bits,
+        value_bits,
+        key_strategy: args.real_key_strategy.into_quant_strategy(),
+        seed: args.seed,
+    };
+    let model_id = runner.model_id().to_string();
+    let mut rows = Vec::new();
+
+    match args.real_eval_mode {
+        RealEvalModeArg::Exact => {
+            let mut exact = SingleRunAccumulator::default();
+            for prompt in &prompts {
+                let trace = runner.generate_exact(&prompt.prompt, &generation)?;
+                exact.observe(&trace);
+            }
+            rows.push(build_real_model_exact_row(
+                &model_id,
+                args.real_eval_mode,
+                &exact,
+            ));
+        }
+        RealEvalModeArg::Quantized => {
+            let mut quantized = SingleRunAccumulator::default();
+            for prompt in &prompts {
+                let trace =
+                    runner.generate_quantized(&prompt.prompt, &generation, &quantization)?;
+                quantized.observe(&trace);
+            }
+            rows.push(build_real_model_quantized_row(
+                &model_id,
+                args.real_eval_mode,
+                args.real_key_strategy,
+                args.bits,
+                value_bits,
+                &quantized,
+            ));
+        }
+        RealEvalModeArg::Compare => {
+            let mut exact = SingleRunAccumulator::default();
+            let mut quantized = SingleRunAccumulator::default();
+            let mut comparison = ComparisonAccumulator::default();
+            for prompt in &prompts {
+                let exact_trace = runner.generate_exact(&prompt.prompt, &generation)?;
+                let quantized_trace =
+                    runner.generate_quantized(&prompt.prompt, &generation, &quantization)?;
+                comparison.observe(&exact_trace, &quantized_trace, args.top_k.max(1));
+                exact.observe(&exact_trace);
+                quantized.observe(&quantized_trace);
+            }
+            rows.push(build_real_model_compare_row(
+                &model_id,
+                args.real_key_strategy,
+                args.bits,
+                value_bits,
+                &exact,
+                &quantized,
+                &comparison,
+            ));
+        }
     }
 
-    Ok(())
+    Ok(BenchmarkReport {
+        mode: args.real_eval_mode.as_str().to_string(),
+        rows,
+    })
+}
+
+fn build_real_model_exact_row(
+    model_id: &str,
+    mode: RealEvalModeArg,
+    exact: &SingleRunAccumulator,
+) -> BenchmarkRow {
+    let cross_entropy = exact.self_cross_entropy();
+    BenchmarkRow {
+        workload: format!("real-model:{model_id}"),
+        source: "real-model".to_string(),
+        model: Some(model_id.to_string()),
+        eval_mode: mode.as_str().to_string(),
+        algorithm: Some("ExactCache".to_string()),
+        backend: "tract-cpu".to_string(),
+        bits: None,
+        value_bits: None,
+        dim: None,
+        samples: exact.samples,
+        tokens: exact.prompt_tokens,
+        queries: 0,
+        generated_tokens: Some(exact.generated_tokens),
+        key_mse: None,
+        logit_rmse: None,
+        output_rmse: None,
+        recall_at_1: None,
+        recall_at_5: None,
+        recall_at_10: None,
+        top_k_agreement: None,
+        token_match_rate: None,
+        divergence_rate: None,
+        mean_first_divergence_step: None,
+        cross_entropy_exact: cross_entropy,
+        cross_entropy_quantized: None,
+        perplexity_exact: cross_entropy.map(f64::exp),
+        perplexity_quantized: None,
+        exact_latency_seconds: Some(exact.latency_seconds),
+        quantized_latency_seconds: None,
+        exact_tokens_per_second: Some(rate(exact.generated_tokens, exact.latency_seconds)),
+        quantized_tokens_per_second: None,
+        kv_memory_exact_bytes: Some(exact.kv_exact_bytes),
+        kv_memory_quantized_bytes: None,
+        compressed_bytes: None,
+        uncompressed_bytes: Some(exact.kv_exact_bytes),
+        compression_ratio: None,
+        quantize_tokens_per_second: None,
+        query_tokens_per_second: None,
+        aggregate_score: None,
+    }
+}
+
+fn build_real_model_quantized_row(
+    model_id: &str,
+    mode: RealEvalModeArg,
+    strategy: KeyStrategyArg,
+    bits: u8,
+    value_bits: u8,
+    quantized: &SingleRunAccumulator,
+) -> BenchmarkRow {
+    let cross_entropy = quantized.self_cross_entropy();
+    let compression_ratio = if quantized.kv_quantized_bytes == 0 {
+        None
+    } else {
+        Some(quantized.kv_exact_bytes as f64 / quantized.kv_quantized_bytes as f64)
+    };
+    BenchmarkRow {
+        workload: format!("real-model:{model_id}"),
+        source: "real-model".to_string(),
+        model: Some(model_id.to_string()),
+        eval_mode: mode.as_str().to_string(),
+        algorithm: Some(strategy.algorithm_name().to_string()),
+        backend: "tract-cpu".to_string(),
+        bits: Some(bits),
+        value_bits: Some(value_bits),
+        dim: None,
+        samples: quantized.samples,
+        tokens: quantized.prompt_tokens,
+        queries: 0,
+        generated_tokens: Some(quantized.generated_tokens),
+        key_mse: None,
+        logit_rmse: None,
+        output_rmse: None,
+        recall_at_1: None,
+        recall_at_5: None,
+        recall_at_10: None,
+        top_k_agreement: None,
+        token_match_rate: None,
+        divergence_rate: None,
+        mean_first_divergence_step: None,
+        cross_entropy_exact: None,
+        cross_entropy_quantized: cross_entropy,
+        perplexity_exact: None,
+        perplexity_quantized: cross_entropy.map(f64::exp),
+        exact_latency_seconds: None,
+        quantized_latency_seconds: Some(quantized.latency_seconds),
+        exact_tokens_per_second: None,
+        quantized_tokens_per_second: Some(rate(
+            quantized.generated_tokens,
+            quantized.latency_seconds,
+        )),
+        kv_memory_exact_bytes: Some(quantized.kv_exact_bytes),
+        kv_memory_quantized_bytes: Some(quantized.kv_quantized_bytes),
+        compressed_bytes: Some(quantized.kv_quantized_bytes),
+        uncompressed_bytes: Some(quantized.kv_exact_bytes),
+        compression_ratio,
+        quantize_tokens_per_second: None,
+        query_tokens_per_second: None,
+        aggregate_score: None,
+    }
+}
+
+fn build_real_model_compare_row(
+    model_id: &str,
+    strategy: KeyStrategyArg,
+    bits: u8,
+    value_bits: u8,
+    exact: &SingleRunAccumulator,
+    quantized: &SingleRunAccumulator,
+    comparison: &ComparisonAccumulator,
+) -> BenchmarkRow {
+    let compression_ratio = if quantized.kv_quantized_bytes == 0 {
+        None
+    } else {
+        Some(quantized.kv_exact_bytes as f64 / quantized.kv_quantized_bytes as f64)
+    };
+    BenchmarkRow {
+        workload: format!("real-model:{model_id}"),
+        source: "real-model".to_string(),
+        model: Some(model_id.to_string()),
+        eval_mode: "compare".to_string(),
+        algorithm: Some(strategy.algorithm_name().to_string()),
+        backend: "tract-cpu".to_string(),
+        bits: Some(bits),
+        value_bits: Some(value_bits),
+        dim: None,
+        samples: exact.samples,
+        tokens: exact.prompt_tokens,
+        queries: 0,
+        generated_tokens: Some(exact.generated_tokens.max(quantized.generated_tokens)),
+        key_mse: None,
+        logit_rmse: comparison.logit_rmse(),
+        output_rmse: None,
+        recall_at_1: None,
+        recall_at_5: None,
+        recall_at_10: None,
+        top_k_agreement: comparison.top_k_agreement(),
+        token_match_rate: comparison.token_match_rate(),
+        divergence_rate: comparison.divergence_rate(),
+        mean_first_divergence_step: comparison.mean_first_divergence_step(),
+        cross_entropy_exact: comparison.reference_cross_entropy_exact(),
+        cross_entropy_quantized: comparison.reference_cross_entropy_quantized(),
+        perplexity_exact: comparison.reference_cross_entropy_exact().map(f64::exp),
+        perplexity_quantized: comparison.reference_cross_entropy_quantized().map(f64::exp),
+        exact_latency_seconds: Some(exact.latency_seconds),
+        quantized_latency_seconds: Some(quantized.latency_seconds),
+        exact_tokens_per_second: Some(rate(exact.generated_tokens, exact.latency_seconds)),
+        quantized_tokens_per_second: Some(rate(
+            quantized.generated_tokens,
+            quantized.latency_seconds,
+        )),
+        kv_memory_exact_bytes: Some(exact.kv_exact_bytes),
+        kv_memory_quantized_bytes: Some(quantized.kv_quantized_bytes),
+        compressed_bytes: Some(quantized.kv_quantized_bytes),
+        uncompressed_bytes: Some(exact.kv_exact_bytes),
+        compression_ratio,
+        quantize_tokens_per_second: None,
+        query_tokens_per_second: None,
+        aggregate_score: None,
+    }
+}
+
+fn print_supported_real_models() {
+    println!("Supported real-model presets:");
+    for model in SupportedRealModel::all() {
+        println!(
+            "  {:<28} {:<44} {}",
+            model.preset_name(),
+            model.model_id(),
+            model.description()
+        );
+    }
+}
+
+fn load_prompt_records(args: &Args) -> turboquant::Result<Vec<PromptRecord>> {
+    if let Some(prompt) = &args.prompt {
+        let trimmed = prompt.trim();
+        if trimmed.is_empty() {
+            return Err(TurboQuantError::ModelConfig(
+                "--prompt must not be empty".into(),
+            ));
+        }
+        return Ok(vec![PromptRecord {
+            prompt: trimmed.to_string(),
+        }]);
+    }
+
+    let path = args.prompts.as_ref().ok_or_else(|| {
+        TurboQuantError::ModelConfig(
+            "real-model mode requires either --prompt or --prompts <file>".into(),
+        )
+    })?;
+    let text = std::fs::read_to_string(path)
+        .map_err(|error| TurboQuantError::Io(format!("{}: {error}", path.display())))?;
+    let mut prompts = Vec::new();
+    if path.extension().is_some_and(|ext| ext == "jsonl") {
+        for line in text.lines() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let value: serde_json::Value = serde_json::from_str(line).map_err(|error| {
+                TurboQuantError::ModelConfig(format!(
+                    "{} contains invalid JSONL: {error}",
+                    path.display()
+                ))
+            })?;
+            let prompt = value
+                .get("prompt")
+                .or_else(|| value.get("text"))
+                .or_else(|| value.get("input"))
+                .or_else(|| value.get("question"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|prompt| !prompt.is_empty())
+                .ok_or_else(|| {
+                    TurboQuantError::ModelConfig(format!(
+                        "{} JSONL records must contain a non-empty prompt/text/input/question field",
+                        path.display()
+                    ))
+                })?;
+            prompts.push(PromptRecord {
+                prompt: prompt.to_string(),
+            });
+            if prompts.len() >= args.max_prompts {
+                break;
+            }
+        }
+    } else {
+        for line in text.lines() {
+            let prompt = line.trim();
+            if prompt.is_empty() {
+                continue;
+            }
+            prompts.push(PromptRecord {
+                prompt: prompt.to_string(),
+            });
+            if prompts.len() >= args.max_prompts {
+                break;
+            }
+        }
+    }
+    if prompts.is_empty() {
+        return Err(TurboQuantError::ModelConfig(format!(
+            "no prompts found in {}",
+            path.display()
+        )));
+    }
+    Ok(prompts)
 }
 
 fn synthetic_workloads(quick: bool, seed: u64) -> Vec<EvalWorkload> {
     let presets = if quick {
         vec![
-            ("gemma-2b-head", 256usize, 128usize, 12usize, 1usize),
-            ("mistral-7b-head", 128usize, 192usize, 16usize, 1usize),
+            (
+                "synthetic-gemma-2b-head-shape",
+                256usize,
+                128usize,
+                12usize,
+                1usize,
+            ),
+            (
+                "synthetic-mistral-7b-head-shape",
+                128usize,
+                192usize,
+                16usize,
+                1usize,
+            ),
         ]
     } else {
         vec![
-            ("gemma-2b-head", 256usize, 1024usize, 96usize, 3usize),
-            ("mistral-7b-head", 128usize, 2048usize, 128usize, 4usize),
-            ("llama-3.1-8b-head", 128usize, 2048usize, 128usize, 4usize),
+            (
+                "synthetic-gemma-2b-head-shape",
+                256usize,
+                1024usize,
+                96usize,
+                3usize,
+            ),
+            (
+                "synthetic-mistral-7b-head-shape",
+                128usize,
+                2048usize,
+                128usize,
+                4usize,
+            ),
+            (
+                "synthetic-llama-3.1-8b-head-shape",
+                128usize,
+                2048usize,
+                128usize,
+                4usize,
+            ),
         ]
     };
 
@@ -262,7 +911,7 @@ fn synthetic_workloads(quick: bool, seed: u64) -> Vec<EvalWorkload> {
         .map(
             |(preset_index, (name, dim, tokens, queries, samples))| EvalWorkload {
                 name: name.to_string(),
-                model: Some(name.to_string()),
+                model: None,
                 source: "synthetic".to_string(),
                 dim,
                 samples: (0..samples)
@@ -323,7 +972,7 @@ fn evenly_spaced_positions(token_count: usize, query_count: usize) -> Vec<usize>
 
 fn load_trace_workload(path: &PathBuf) -> turboquant::Result<EvalWorkload> {
     let trace = KvTrace::load(path)?;
-    let name = trace
+    let base_name = trace
         .metadata
         .benchmark
         .clone()
@@ -332,12 +981,6 @@ fn load_trace_workload(path: &PathBuf) -> turboquant::Result<EvalWorkload> {
                 .map(|stem| stem.to_string_lossy().to_string())
         })
         .unwrap_or_else(|| "trace".to_string());
-    let source = trace
-        .metadata
-        .suite
-        .clone()
-        .unwrap_or_else(|| "trace".to_string());
-
     let samples = trace
         .samples
         .into_iter()
@@ -352,9 +995,9 @@ fn load_trace_workload(path: &PathBuf) -> turboquant::Result<EvalWorkload> {
         .collect::<turboquant::Result<Vec<_>>>()?;
 
     Ok(EvalWorkload {
-        name,
+        name: format!("trace:{base_name}"),
         model: trace.metadata.model,
-        source,
+        source: "trace".to_string(),
         dim: trace.dim,
         samples,
     })
@@ -538,29 +1181,46 @@ fn evaluate_workload(
         workload: workload.name.clone(),
         source: workload.source.clone(),
         model: workload.model.clone(),
-        algorithm: algorithm.name().to_string(),
+        eval_mode: "approximation".to_string(),
+        algorithm: Some(algorithm.name().to_string()),
         backend: backend.name().to_string(),
-        bits,
-        dim,
+        bits: Some(bits),
+        value_bits: None,
+        dim: Some(dim),
         samples: workload.samples.len(),
         tokens: token_count,
         queries: query_count,
+        generated_tokens: None,
         key_mse: if key_mse_batches == 0 {
             None
         } else {
             Some(key_mse_sum / key_mse_batches as f64)
         },
-        logit_rmse: metrics.logit_rmse(),
-        output_rmse: metrics.output_rmse(),
-        recall_at_1: metrics.recall_at_1(),
-        recall_at_5: metrics.recall_at_5(),
-        recall_at_10: metrics.recall_at_10(),
-        compressed_bytes,
-        uncompressed_bytes,
-        compression_ratio,
-        quantize_tokens_per_second: rate(token_count, quantize_time),
-        query_tokens_per_second: rate(query_count, query_time),
-        aggregate_score,
+        logit_rmse: Some(metrics.logit_rmse()),
+        output_rmse: Some(metrics.output_rmse()),
+        recall_at_1: Some(metrics.recall_at_1()),
+        recall_at_5: Some(metrics.recall_at_5()),
+        recall_at_10: Some(metrics.recall_at_10()),
+        top_k_agreement: None,
+        token_match_rate: None,
+        divergence_rate: None,
+        mean_first_divergence_step: None,
+        cross_entropy_exact: None,
+        cross_entropy_quantized: None,
+        perplexity_exact: None,
+        perplexity_quantized: None,
+        exact_latency_seconds: None,
+        quantized_latency_seconds: None,
+        exact_tokens_per_second: None,
+        quantized_tokens_per_second: None,
+        kv_memory_exact_bytes: None,
+        kv_memory_quantized_bytes: None,
+        compressed_bytes: Some(compressed_bytes),
+        uncompressed_bytes: Some(uncompressed_bytes),
+        compression_ratio: Some(compression_ratio),
+        quantize_tokens_per_second: Some(rate(token_count, quantize_time)),
+        query_tokens_per_second: Some(rate(query_count, query_time)),
+        aggregate_score: Some(aggregate_score),
     })
 }
 
@@ -766,6 +1426,36 @@ fn top_k_indices(values: &[f64], k: usize) -> Vec<usize> {
     indices
 }
 
+fn top_k_agreement(left: &[f32], right: &[f32], k: usize) -> f64 {
+    let left_top = top_k_indices_f32(left, k.max(1));
+    let right_top = top_k_indices_f32(right, k.max(1));
+    let left_set: HashSet<usize> = left_top.into_iter().collect();
+    let right_set: HashSet<usize> = right_top.into_iter().collect();
+    let overlap = left_set.intersection(&right_set).count();
+    overlap as f64 / k.max(1) as f64
+}
+
+fn top_k_indices_f32(values: &[f32], k: usize) -> Vec<usize> {
+    let mut indices: Vec<usize> = (0..values.len()).collect();
+    indices.sort_by(|left, right| values[*right].total_cmp(&values[*left]));
+    indices.truncate(k.min(indices.len()));
+    indices
+}
+
+fn negative_log_probability(logits: &[f32], token_index: usize) -> f64 {
+    if logits.is_empty() || token_index >= logits.len() {
+        return 0.0;
+    }
+    let max_logit = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let log_sum_exp = logits
+        .iter()
+        .map(|logit| (*logit - max_logit).exp() as f64)
+        .sum::<f64>()
+        .ln()
+        + max_logit as f64;
+    log_sum_exp - logits[token_index] as f64
+}
+
 fn aggregate_score(
     logit_rmse: f64,
     output_rmse: f64,
@@ -809,47 +1499,87 @@ fn average(total: f64, count: usize) -> f64 {
 
 fn print_report(report: &BenchmarkReport) {
     println!("==============================================");
-    println!(
-        " TurboQuant Evaluation ({}, backend={}, {}-bit)",
-        report.mode, report.backend, report.bits
-    );
-    println!(" Inspired by the TurboQuant paper's long-context scoring setup.");
+    println!(" TurboQuant Benchmark ({})", report.mode);
     println!("==============================================\n");
-    println!(
-        "  {:>18} {:>16} {:>6} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8}",
-        "workload", "algorithm", "dim", "logit", "output", "R@1", "R@5", "ratio", "score"
-    );
-    println!(
-        "  {:-<18} {:-<16} {:-<6} {:-<8} {:-<8} {:-<8} {:-<8} {:-<8} {:-<8}",
-        "", "", "", "", "", "", "", "", ""
-    );
 
     for row in &report.rows {
-        println!(
-            "  {:>18} {:>16} {:>6} {:>8.4} {:>8.4} {:>8.3} {:>8.3} {:>7.1}x {:>7.1}",
-            row.workload,
-            row.algorithm,
-            row.dim,
-            row.logit_rmse,
-            row.output_rmse,
-            row.recall_at_1,
-            row.recall_at_5,
-            row.compression_ratio,
-            row.aggregate_score
-        );
+        match row.source.as_str() {
+            "real-model" => {
+                println!(
+                    "[real-model] {} / {} / {}",
+                    row.model.as_deref().unwrap_or(&row.workload),
+                    row.eval_mode,
+                    row.algorithm.as_deref().unwrap_or("n/a")
+                );
+                println!(
+                    "  tokens={} generated={} logit_rmse={} topk={} token_match={} ratio={} exact_tps={} quant_tps={}",
+                    row.tokens,
+                    row.generated_tokens.unwrap_or(0),
+                    format_opt(row.logit_rmse, 4),
+                    format_opt(row.top_k_agreement, 3),
+                    format_opt(row.token_match_rate, 3),
+                    format_ratio(row.compression_ratio),
+                    format_opt(row.exact_tokens_per_second, 1),
+                    format_opt(row.quantized_tokens_per_second, 1),
+                );
+                println!(
+                    "  ce_exact={} ce_quantized={} exact_latency={}s quant_latency={}s kv_exact={} kv_quantized={}",
+                    format_opt(row.cross_entropy_exact, 4),
+                    format_opt(row.cross_entropy_quantized, 4),
+                    format_opt(row.exact_latency_seconds, 3),
+                    format_opt(row.quantized_latency_seconds, 3),
+                    format_usize(row.kv_memory_exact_bytes),
+                    format_usize(row.kv_memory_quantized_bytes),
+                );
+            }
+            _ => {
+                println!(
+                    "[{}] {} / {} / {}",
+                    row.source,
+                    row.workload,
+                    row.algorithm.as_deref().unwrap_or("n/a"),
+                    row.backend
+                );
+                println!(
+                    "  dim={} logit_rmse={} output_rmse={} r1={} r5={} r10={} ratio={} score={}",
+                    row.dim
+                        .map(|dim| dim.to_string())
+                        .unwrap_or_else(|| "-".to_string()),
+                    format_opt(row.logit_rmse, 4),
+                    format_opt(row.output_rmse, 4),
+                    format_opt(row.recall_at_1, 3),
+                    format_opt(row.recall_at_5, 3),
+                    format_opt(row.recall_at_10, 3),
+                    format_ratio(row.compression_ratio),
+                    format_opt(row.aggregate_score, 1),
+                );
+                println!(
+                    "  quantize_tps={} query_tps={} bytes={} -> {}",
+                    format_opt(row.quantize_tokens_per_second, 1),
+                    format_opt(row.query_tokens_per_second, 1),
+                    format_usize(row.uncompressed_bytes),
+                    format_usize(row.compressed_bytes),
+                );
+            }
+        }
+        println!();
     }
+}
 
-    println!("\n  Additional metrics:");
-    for row in &report.rows {
-        println!(
-            "  {} / {}: R@10={:.3}, quantize={:.0} tok/s, query={:.0} q/s, bytes={} -> {}",
-            row.workload,
-            row.algorithm,
-            row.recall_at_10,
-            row.quantize_tokens_per_second,
-            row.query_tokens_per_second,
-            row.uncompressed_bytes,
-            row.compressed_bytes
-        );
-    }
+fn format_opt(value: Option<f64>, precision: usize) -> String {
+    value
+        .map(|value| format!("{value:.precision$}"))
+        .unwrap_or_else(|| "-".to_string())
+}
+
+fn format_ratio(value: Option<f64>) -> String {
+    value
+        .map(|value| format!("{value:.2}x"))
+        .unwrap_or_else(|| "-".to_string())
+}
+
+fn format_usize(value: Option<usize>) -> String {
+    value
+        .map(|value| value.to_string())
+        .unwrap_or_else(|| "-".to_string())
 }

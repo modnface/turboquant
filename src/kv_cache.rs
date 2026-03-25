@@ -358,6 +358,51 @@ impl QuantizedKVCache {
         }
     }
 
+    /// Reconstruct all key vectors from the cache.
+    ///
+    /// This is primarily useful for end-to-end model evaluation paths that need
+    /// approximate past-key tensors after quantization.
+    pub fn reconstruct_keys(&self) -> Result<Vec<Vec<f64>>> {
+        match &self.keys {
+            Some(QuantizedKeys::MSE(batch)) => {
+                let quantizer = self.key_quantizer_mse.as_ref().ok_or_else(|| {
+                    TurboQuantError::Internal("MSE key quantizer not initialized".into())
+                })?;
+                batch_dequantize_mse(quantizer, batch)
+            }
+            Some(QuantizedKeys::Prod(batch)) => {
+                let quantizer = self.key_quantizer_prod.as_ref().ok_or_else(|| {
+                    TurboQuantError::Internal("Prod key quantizer not initialized".into())
+                })?;
+                let mut keys = Vec::with_capacity(batch.len());
+                for index in 0..batch.len() {
+                    let quantized = crate::turboquant_prod::ProdQuantized {
+                        mse_indices: batch.unpack_mse_indices(index).ok_or_else(|| {
+                            TurboQuantError::Internal(format!(
+                                "missing packed Prod MSE row {index} in key reconstruction"
+                            ))
+                        })?,
+                        qjl_signs: batch.unpack_qjl_signs(index).ok_or_else(|| {
+                            TurboQuantError::Internal(format!(
+                                "missing packed Prod QJL row {index} in key reconstruction"
+                            ))
+                        })?,
+                        residual_norm: batch.residual_norm(index).ok_or_else(|| {
+                            TurboQuantError::Internal(format!(
+                                "missing residual norm row {index} in key reconstruction"
+                            ))
+                        })?,
+                        bit_width: batch.bit_width,
+                        dim: batch.dim,
+                    };
+                    keys.push(quantizer.dequantize(&quantized)?);
+                }
+                Ok(keys)
+            }
+            None => Ok(Vec::new()),
+        }
+    }
+
     /// Compute the full attention output for a query.
     ///
     /// Performs: softmax(Q·K^T / √d) · V
@@ -728,6 +773,22 @@ impl MultiHeadKVCache {
         for head in &mut self.heads {
             head.clear();
         }
+    }
+
+    /// Reconstruct keys for every head.
+    pub fn reconstruct_keys_all(&self) -> Result<Vec<Vec<Vec<f64>>>> {
+        self.heads
+            .iter()
+            .map(QuantizedKVCache::reconstruct_keys)
+            .collect()
+    }
+
+    /// Reconstruct values for every head.
+    pub fn reconstruct_values_all(&self) -> Result<Vec<Vec<Vec<f64>>>> {
+        self.heads
+            .iter()
+            .map(QuantizedKVCache::reconstruct_values)
+            .collect()
     }
 }
 

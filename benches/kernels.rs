@@ -1,4 +1,6 @@
-use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion};
+use std::hint::black_box;
+
+use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
 use turboquant::backend::{dot, ExecutionBackend};
 use turboquant::batch::{batch_attention_scores_mse_with_backend, batch_quantize_mse_with_backend};
 use turboquant::utils::normalize;

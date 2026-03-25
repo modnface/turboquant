@@ -1,6 +1,12 @@
 # TurboQuant
 
-TurboQuant is a Rust library for research-grade vector quantization of LLM KV-cache style vectors, with CPU SIMD kernels, an experimental WGPU batch backend, and benchmark tooling for synthetic and model-derived traces.
+TurboQuant is a Rust library for research-grade vector quantization of LLM KV caches. It now includes three benchmark/evaluation paths:
+
+- `synthetic`: model-shaped random vectors
+- `trace`: exported per-head safetensors traces
+- `real-model`: true end-to-end decoder inference on lightweight ONNX models with iterative past-key-value reuse
+
+Current status as of 2026-03-25: alpha. Suitable for local research, benchmarking, and integration experiments. Not yet a production inference backend.
 
 ## Installation
 
@@ -14,193 +20,178 @@ Rust `1.87.0+` is required.
 Feature flags:
 
 - default: scalar CPU path plus runtime-dispatched SIMD
-- `gpu`: experimental Burn/WGPU batch backend
-
-## Quick Start
-
-```rust
-use turboquant::TurboQuantMSE;
-use turboquant::utils::normalize;
-
-let dim = 128;
-let tq = TurboQuantMSE::new(dim, 4, 42)?;
-
-let raw: Vec<f64> = (0..dim).map(|i| i as f64).collect();
-let x = normalize(&raw)?;
-
-let q = tq.quantize(&x)?;
-let x_hat = tq.dequantize(&q)?;
-
-println!(
-    "compression={:.1}x mse={:.6}",
-    q.compression_ratio(),
-    tq.actual_mse(&x)?
-);
-# let _ = x_hat;
-# Ok::<(), turboquant::TurboQuantError>(())
-```
+- `gpu`: experimental Burn/WGPU batch kernels
 
 ## Core APIs
 
 | Type | Purpose | Notes |
 |------|---------|-------|
-| `TurboQuantMSE` | Quantize for reconstruction quality | Random rotation + scalar codebook |
-| `TurboQuantProd` | Quantize for inner-product estimation | MSE stage plus QJL residual sketch |
-| `QJL` | Standalone 1-bit sketch | Accepts finite vectors |
-| `PolarQuant` | Experimental alternative quantizer | Requires power-of-two dimension |
+| `TurboQuantMSE` | Reconstruction-oriented vector quantization | Unit-norm input contract |
+| `TurboQuantProd` | Inner-product-oriented vector quantization | Requires `bit_width >= 2` |
 | `BatchQuantizedMSE` / `BatchQuantizedProd` | Packed batch storage | Validate layout after deserialization |
-| `QuantizedKVCache` | Single-head quantized cache | Useful for attention-score experiments |
-| `MultiHeadKVCache` | Multi-head cache wrapper | Enforces matching token counts per head |
-| `KvTrace` | Safetensors trace loader | For exported real-model workloads |
+| `QuantizedKVCache` / `MultiHeadKVCache` | Quantized KV cache helpers | Keys and values can be reconstructed |
+| `KvTrace` | Trace loader for exported per-head workloads | Rejects invalid query positions |
+| `RealModelRunner` | End-to-end ONNX decoder runner via `tract` | CPU-oriented real-model path |
 
-## Input Contract
+## Real-Model Support
 
-Most of the crate assumes **finite, unit-norm vectors**.
+The repository now has a true decoder loop for lightweight open-source models:
 
-- `TurboQuantMSE`, `TurboQuantProd`, and KV-cache keys and values require normalized inputs.
-- `TurboQuantProd::new` requires `bit_width >= 2`.
-- `PolarQuant::new` requires a power-of-two dimension.
-- `QJL` accepts finite vectors and validates sketch lengths before use.
-- Deserialized `BatchQuantizedMSE` and `BatchQuantizedProd` payloads should be treated as untrusted data; use `validate_layout()` before external reuse.
-- `KvTrace` rejects negative or out-of-range query positions.
+- load a tokenizer and ONNX decoder bundle
+- run prompt prefill
+- run iterative decoding with explicit `past_key_values`
+- compare exact cache reuse vs quantized cache reuse in the actual decode loop
 
-If you are feeding raw activations into the library, call `turboquant::utils::normalize` first unless you already enforce the unit-norm invariant upstream.
+The real-model execution backend is `tract` on CPU. Burn remains in the repository for optional WGPU batch quantization kernels, but it is not the primary path for full decoder inference because tract is currently the cleaner Rust path for ONNX causal-LM execution with explicit KV-cache I/O.
 
-## Common Workflows
+### Supported Lightweight Models
 
-### Reconstruction-Oriented Quantization
+The documented export presets currently target:
 
-```rust
-use turboquant::TurboQuantMSE;
-use turboquant::utils::normalize;
+- `HuggingFaceTB/SmolLM2-135M-Instruct`
+- `Qwen/Qwen2.5-0.5B-Instruct`
 
-let dim = 128;
-let tq = TurboQuantMSE::new(dim, 4, 42)?;
-let x = normalize(&vec![1.0; dim])?;
+Other decoder-only models can work if their exported ONNX bundle exposes:
 
-let q = tq.quantize(&x)?;
-let x_hat = tq.dequantize(&q)?;
-let bound = tq.distortion_bound();
+- `input_ids`
+- optional `attention_mask`, `position_ids`, `cache_position`, `use_cache_branch`
+- `past_key_values.<layer>.{key,value}`
+- `present.<layer>.{key,value}`
+- `logits`
 
-# let _ = (x_hat, bound);
-# Ok::<(), turboquant::TurboQuantError>(())
-```
+### Important Honesty Note
 
-### Inner-Product Estimation
+The quantized real-model path quantizes the cache in the real decode loop, then reconstructs float tensors before feeding them back into tract for the next step. That means:
 
-```rust
-use turboquant::TurboQuantProd;
-use turboquant::utils::normalize;
+- KV storage metrics reflect the quantized cache representation
+- generation quality reflects quantized-cache reuse
+- tract still performs standard float attention math internally
 
-let dim = 128;
-let tq = TurboQuantProd::new(dim, 3, 42)?;
-let x = normalize(&vec![1.0; dim])?;
-let query = normalize(&vec![0.5; dim])?;
+This is true end-to-end model execution with quantized cache feedback, but it is not a custom quantized attention kernel inside the ONNX runtime.
 
-let q = tq.quantize(&x)?;
-let score = tq.estimate_inner_product(&q, &query)?;
+## ONNX Export Workflow
 
-# let _ = score;
-# Ok::<(), turboquant::TurboQuantError>(())
-```
+Pinned Python dependencies for the real-model scripts live in [`scripts/requirements-real-model.txt`](scripts/requirements-real-model.txt).
 
-### Quantized KV Cache
-
-```rust
-use turboquant::kv_cache::{KVCacheConfig, QuantStrategy, QuantizedKVCache};
-use turboquant::utils::normalize;
-
-let dim = 64;
-let config = KVCacheConfig::new(dim)
-    .with_key_bits(4)
-    .with_value_bits(4)
-    .with_key_strategy(QuantStrategy::Prod)
-    .with_max_tokens(128);
-
-let mut cache = QuantizedKVCache::new(config)?;
-let keys = vec![normalize(&vec![1.0; dim])?];
-let values = vec![normalize(&vec![1.0; dim])?];
-let query = normalize(&vec![1.0; dim])?;
-
-cache.append(&keys, &values)?;
-let scores = cache.attention_scores(&query)?;
-
-# let _ = scores;
-# Ok::<(), turboquant::TurboQuantError>(())
-```
-
-### Backend-Aware Batch APIs
-
-```rust
-use turboquant::{
-    batch_attention_scores_mse_with_backend, batch_quantize_mse_with_backend, ExecutionBackend,
-    TurboQuantMSE,
-};
-use turboquant::utils::normalize;
-
-let dim = 128;
-let quantizer = TurboQuantMSE::new(dim, 4, 42)?;
-let vectors = vec![normalize(&vec![1.0; dim])?, normalize(&vec![0.5; dim])?];
-let query = normalize(&vec![0.25; dim])?;
-
-let batch = batch_quantize_mse_with_backend(ExecutionBackend::Simd, &quantizer, &vectors)?;
-let scores =
-    batch_attention_scores_mse_with_backend(ExecutionBackend::Simd, &quantizer, &batch, &query)?;
-
-# let _ = scores;
-# Ok::<(), turboquant::TurboQuantError>(())
-```
-
-## How It Works
-
-```text
-input vector
-  -> random rotation
-  -> scalar quantization                     (TurboQuantMSE)
-  -> residual sketch for dot products       (TurboQuantProd / QJL)
-  -> packed storage for batches and caches  (batch, bitpack, kv_cache)
-  -> optional execution backends            (backend, gpu)
-```
-
-More detail lives in [ARCHITECTURE.md](ARCHITECTURE.md).
-
-## Benchmarks
-
-The repository includes both kernel-level and end-to-end benchmark paths.
-
-- `cargo bench --bench kernels`
-  Measures CPU kernel throughput for dot products, MSE batch quantization, and attention-score estimation with scalar and SIMD backends.
-- `cargo run --release --example benchmark -- --quick`
-  Runs an end-to-end evaluation with logit RMSE, attention-output RMSE, Recall@{1,5,10}, compression ratio, and throughput on model-shaped synthetic workloads.
-
-Experimental WGPU path:
+Example setup:
 
 ```bash
-cargo run --release --example benchmark --features gpu -- --quick --backend wgpu
+python3 -m venv .venv
+. .venv/bin/activate
+pip install -r scripts/requirements-real-model.txt
 ```
 
-Real-model trace flow:
+Export a documented lightweight preset:
 
 ```bash
-python scripts/export_hf_kv.py \
+python3 scripts/export_hf_decoder_onnx.py \
+  --preset smollm2-135m-instruct \
+  --output-dir artifacts/smollm2-135m-onnx
+```
+
+Or export an explicit model id:
+
+```bash
+python3 scripts/export_hf_decoder_onnx.py \
+  --model Qwen/Qwen2.5-0.5B-Instruct \
+  --output-dir artifacts/qwen2.5-0.5b-onnx
+```
+
+The export helper targets `text-generation-with-past` and defaults to `fp32`, which is the current recommended dtype for tract compatibility.
+
+## Benchmark CLI
+
+Synthetic quick run:
+
+```bash
+cargo run --release --example benchmark -- --workload synthetic --quick
+```
+
+Trace run:
+
+```bash
+cargo run --release --example benchmark -- \
+  --workload trace \
+  --trace traces/example.safetensors
+```
+
+Real-model exact run:
+
+```bash
+cargo run --release --example benchmark -- \
+  --workload real-model \
+  --real-model-dir artifacts/smollm2-135m-onnx \
+  --prompt "Summarize the role of a KV cache in one sentence." \
+  --real-eval-mode exact \
+  --max-new-tokens 16
+```
+
+Real-model quantized run:
+
+```bash
+cargo run --release --example benchmark -- \
+  --workload real-model \
+  --real-model-dir artifacts/smollm2-135m-onnx \
+  --prompt "Summarize the role of a KV cache in one sentence." \
+  --real-eval-mode quantized \
+  --bits 4 \
+  --real-key-strategy prod \
+  --max-new-tokens 16
+```
+
+Real-model side-by-side comparison:
+
+```bash
+cargo run --release --example benchmark -- \
+  --workload real-model \
+  --real-model-dir artifacts/smollm2-135m-onnx \
+  --prompt "Summarize the role of a KV cache in one sentence." \
+  --real-eval-mode compare \
+  --bits 4 \
+  --value-bits 4 \
+  --real-key-strategy prod \
+  --top-k 5 \
+  --max-new-tokens 16
+```
+
+The CLI reports `source` explicitly as `synthetic`, `trace`, or `real-model` to avoid confusing model-shaped workloads with true decoder runs.
+
+## Real-Model Metrics
+
+`real-model` mode can report:
+
+- next-token logit RMSE
+- top-k agreement
+- token match rate and divergence rate
+- reference-token cross-entropy / perplexity
+- latency
+- tokens/sec
+- exact vs quantized KV memory usage
+
+For `compare` mode, cross-entropy is computed against the exact run's generated token at each shared step. This is a distribution-drift metric, not a dataset perplexity claim.
+
+## Trace Workflow
+
+The existing trace exporter is still available when you want per-head analysis rather than full-model decode:
+
+```bash
+python3 scripts/export_hf_kv.py \
   --model mistralai/Mistral-7B-Instruct-v0.3 \
-  --input prompts.jsonl \
+  --input prompts.txt \
   --output traces/mistral_layer0_head0.safetensors \
   --layer 0 \
   --head 0
-
-cargo run --release --example benchmark -- --trace traces/mistral_layer0_head0.safetensors
 ```
 
-Notes:
+Then run:
 
-- The Rust benchmark normalizes loaded vectors to match the crate’s current unit-norm contract.
-- The Python exporter writes pre-RoPE Q/K/V projections from Hugging Face attention modules.
-- The Burn/WGPU path currently accelerates the MSE stage fully and uses a hybrid GPU+CPU path for `TurboQuantProd`.
+```bash
+cargo run --release --example benchmark -- \
+  --workload trace \
+  --trace traces/mistral_layer0_head0.safetensors
+```
 
 ## Validation Commands
-
-These commands are the current repository quality gates:
 
 ```bash
 cargo fmt -- --check
@@ -211,48 +202,28 @@ cargo llvm-cov --workspace --all-features --summary-only
 cargo audit
 ```
 
-## Limitations Register
+## CI-Safe vs Manual Tests
 
-- The WGPU backend is experimental and should be treated as a benchmark/prototyping path, not a production serving guarantee.
-- The crate is a library. It does not provide service deployment, request tracing, health checks, or monitoring endpoints.
-- Real-model evaluation currently depends on exported pre-RoPE traces rather than direct model execution in Rust.
-- Optional GPU dependencies pull in transitive crates with unmaintained warnings from `cargo audit`; see the audit output before enabling that stack in a sensitive environment.
-- `PolarQuant` remains an experimental alternative quantizer.
+CI-safe:
 
-## Roadmap
+- `cargo test --all-features`
+  Includes a tiny local ONNX fixture that exercises the real-model tract/tokenizer/KV-cache path without downloading external weights.
 
-### Milestone 1: API Hardening
+Manual heavier smoke test:
 
-Exit criteria: complete public API docs, serialized payload validation on all packed types, and stable all-features CI coverage above threshold.
+```bash
+TURBOQUANT_REAL_MODEL_DIR=artifacts/smollm2-135m-onnx \
+  cargo test --all-features manual_exported_real_model_smoke_test -- --ignored --nocapture
+```
 
-### Milestone 2: GPU Backend Maturity
+## Limitations
 
-Exit criteria: full-feature parity for batch scoring paths, documented performance envelope, and clear support matrix per platform.
-
-### Milestone 3: Broader Model Evaluation
-
-Exit criteria: scripted evaluation workflow across the supported benchmark suites and a documented reproducibility path for published numbers.
+- The real-model backend is CPU-oriented and currently uses `tract`, not Burn.
+- Quantized real-model evaluation reconstructs float past tensors before the next tract step.
+- The WGPU/Burn path remains experimental and is still primarily a batch-kernel benchmark surface.
+- The crate still assumes unit-norm vectors for the core quantizer APIs; the real-model path handles raw KV tensors by storing norms separately.
+- This repository does not provide production serving, observability, or deployment tooling.
 
 ## Contributing
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for local setup, quality gates, and review expectations.
-
-## Help
-
-- Open an issue on the GitHub repository for bugs, regressions, or unclear behavior.
-- Read [ARCHITECTURE.md](ARCHITECTURE.md) for module boundaries and invariants.
-- Read [AGENTS.md](AGENTS.md) if you are using an autonomous coding agent on this repository.
-
-## Changelog
-
-User-visible changes are tracked in [CHANGELOG.md](CHANGELOG.md).
-
-## License
-
-MIT. See [LICENSE](LICENSE).
-
-## References
-
-1. Zandieh, Mirrokni. [*TurboQuant: A Near-Optimal Vector Quantizer for LLM KV Cache*](https://arxiv.org/abs/2504.19874)
-2. [*Quantized Johnson-Lindenstrauss Transform*](https://arxiv.org/abs/2406.03482)
-3. [*PolarQuant: Polar Coordinate Quantization for KV Caches*](https://arxiv.org/abs/2502.02617)
+See [CONTRIBUTING.md](CONTRIBUTING.md), [ARCHITECTURE.md](ARCHITECTURE.md), and [AGENTS.md](AGENTS.md).
