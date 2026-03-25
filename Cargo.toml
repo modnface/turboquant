@@ -2,7 +2,7 @@
 name = "turboquant"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.86.0"
+rust-version = "1.87.0"
 description = "Implementation of Google's TurboQuant algorithm for vector quantization"
 license = "MIT"
 repository = "https://github.com/abdelstark/turboquant"
@@ -23,7 +23,7 @@ rand_distr = "0.4"
 num-traits = "0.2"
 thiserror = "2"
 serde = { version = "1", features = ["derive"] }
-nalgebra = { version = "0.33", features = ["serde-serialize"] }
+nalgebra = { version = "0.34.1", features = ["serde-serialize"] }
 
 [dev-dependencies]
 approx = "0.5"

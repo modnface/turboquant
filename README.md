@@ -1,63 +1,83 @@
 # TurboQuant
 
-TurboQuant is a Rust library for experimenting with near-optimal vector quantization for normalized vectors, with a focus on LLM KV-cache compression research.
+TurboQuant is a Rust library for vector quantization on normalized vectors, built around the TurboQuant pipeline for LLM KV-cache research.
+
+It gives you a readable implementation of:
+
+- `TurboQuantMSE` for reconstruction-oriented quantization
+- `TurboQuantProd` for inner-product estimation with a QJL residual sketch
+- `PolarQuant` for a separate polar-coordinate quantization path
+- Packed batch and KV-cache adapters for attention-style workloads
+
+This crate is for research, benchmarking, and prototype integrations. It is not yet a production serving stack.
 
 ## Status
 
-As of 2026-03-25, this project is **alpha**. It is suitable for research, benchmarking, and integration prototypes on normalized vectors. It is not yet suitable for production LLM serving paths that require SIMD/GPU acceleration, sub-quadratic memory use, or compatibility guarantees for long-term serialized artifacts.
+As of 2026-03-25, TurboQuant is **alpha**.
 
-Breaking changes in the next release: none planned, but pre-1.0 API and serialization details should still be treated as unstable.
+- Good fit: algorithm work, benchmark baselines, serialization tests, prototype cache integrations
+- Not a good fit yet: large-scale serving paths that need SIMD, GPU kernels, sub-quadratic transforms, or stable long-term serialization guarantees
 
-## Why This Exists
+Breaking changes are still possible before `1.0`.
 
-This crate packages the core TurboQuant building blocks in one place:
+## Why This Crate Exists
 
-- `TurboQuantMSE` for reconstruction-oriented quantization.
-- `TurboQuantProd` for inner-product estimation with a QJL residual sketch.
-- `PolarQuant` as an alternative hierarchical quantizer.
-- Batch and KV-cache helpers for testing realistic attention workflows.
+Most papers in this area stop at formulas, figures, or partial code. This repository tries to do the boring part properly:
 
-The repository is designed to be readable and reproducible first. The examples and benchmarks are meant to help validate algorithmic behavior, not to claim production serving performance.
+- Keep the math close to the paper
+- Make invariants explicit at the API boundary
+- Reject malformed quantized payloads with typed errors
+- Ship examples and benchmarks that are easy to rerun
 
-## Who This Is For
+If you want a small Rust codebase that you can actually read end to end, that is the point of this crate.
 
-- Rust developers experimenting with LLM KV-cache compression.
-- Researchers who want a standalone implementation of the TurboQuant and QJL ideas.
-- Contributors working on quantization accuracy, storage layout, or cache integration.
+## Installation
 
-Deployment context: this repository is primarily a Rust library with example binaries. It is not a network service and does not include a production deployment target.
+```toml
+[dependencies]
+turboquant = "0.1.0"
+```
+
+Rust `1.87.0+` is required.
 
 ## Quick Start
-
-```bash
-cargo add turboquant
-```
 
 ```rust
 use turboquant::TurboQuantMSE;
 use turboquant::utils::normalize;
 
 let dim = 128;
-let bit_width = 4;
+let tq = TurboQuantMSE::new(dim, 4, 42)?;
 
-let tq = TurboQuantMSE::new(dim, bit_width, 42)?;
 let raw: Vec<f64> = (0..dim).map(|i| i as f64).collect();
 let x = normalize(&raw)?;
 
 let q = tq.quantize(&x)?;
-let x_approx = tq.dequantize(&q)?;
+let x_hat = tq.dequantize(&q)?;
 
 println!(
     "compression={:.1}x mse={:.6}",
     q.compression_ratio(),
     tq.actual_mse(&x)?
 );
+# let _ = x_hat;
 # Ok::<(), turboquant::TurboQuantError>(())
 ```
 
-## Core Workflows
+## Core APIs
 
-### MSE-Oriented Quantization
+| Type | Purpose | Notes |
+|------|---------|-------|
+| `TurboQuantMSE` | Quantize for reconstruction quality | Random rotation + scalar codebook |
+| `TurboQuantProd` | Quantize for inner-product estimation | MSE stage plus QJL residual sketch |
+| `QJL` | Standalone 1-bit sketch | Accepts finite vectors |
+| `PolarQuant` | Experimental alternative quantizer | Requires power-of-two dimension |
+| `QuantizedKVCache` | Single-head quantized cache | Useful for attention-score experiments |
+| `MultiHeadKVCache` | Multi-head cache wrapper | Enforces matching token counts per head |
+
+## Common Workflows
+
+### Reconstruction-Oriented Quantization
 
 ```rust
 use turboquant::TurboQuantMSE;
@@ -68,9 +88,10 @@ let tq = TurboQuantMSE::new(dim, 4, 42)?;
 let x = normalize(&vec![1.0; dim])?;
 
 let q = tq.quantize(&x)?;
-let x_approx = tq.dequantize(&q)?;
+let x_hat = tq.dequantize(&q)?;
 let bound = tq.distortion_bound();
-# let _ = (x_approx, bound);
+
+# let _ = (x_hat, bound);
 # Ok::<(), turboquant::TurboQuantError>(())
 ```
 
@@ -86,8 +107,9 @@ let x = normalize(&vec![1.0; dim])?;
 let query = normalize(&vec![0.5; dim])?;
 
 let q = tq.quantize(&x)?;
-let estimate = tq.estimate_inner_product(&q, &query)?;
-# let _ = estimate;
+let score = tq.estimate_inner_product(&q, &query)?;
+
+# let _ = score;
 # Ok::<(), turboquant::TurboQuantError>(())
 ```
 
@@ -111,38 +133,40 @@ let query = normalize(&vec![1.0; dim])?;
 
 cache.append(&keys, &values)?;
 let scores = cache.attention_scores(&query)?;
+
 # let _ = scores;
 # Ok::<(), turboquant::TurboQuantError>(())
 ```
 
 ## Input Contract
 
-`TurboQuantMSE`, `TurboQuantProd`, and the KV-cache helpers all operate on **unit-norm, finite vectors**. Call `turboquant::utils::normalize` before quantizing unless you already guarantee that invariant upstream.
+Most of the library assumes **finite, unit-norm vectors**.
 
-Additional constraints:
+- `TurboQuantMSE`, `TurboQuantProd`, and KV-cache keys and values require normalized inputs
+- `TurboQuantProd::new` requires `bit_width >= 2`
+- `PolarQuant::new` requires a power-of-two dimension
+- `QJL` accepts finite vectors and validates sketch lengths before use
+- Multi-head cache append operations require every head to receive the same number of new tokens
 
-- `TurboQuantProd::new` requires `bit_width >= 2`.
-- `PolarQuant::new` requires `dim` to be a power of two.
-- `QJL` accepts general finite vectors, not only unit vectors.
-- Multi-head cache appends require every head to receive the same number of new tokens.
+If you are feeding raw activations into the library, call `turboquant::utils::normalize` first unless you already enforce that invariant upstream.
 
-Malformed quantized payloads are validated before dequantization or score estimation and return typed errors instead of silently truncating or panicking.
+Malformed payloads are checked before dequantization or score estimation. The crate returns typed errors such as `LengthMismatch`, `InvalidQuantizationIndex`, and `BitWidthMismatch` instead of silently truncating data.
 
-## Architecture
-
-See [ARCHITECTURE.md](ARCHITECTURE.md) for the module map, invariants, error-handling rules, and the library runbook.
-
-At a high level:
+## How It Is Structured
 
 ```text
-normalized input
-  -> random rotation + scalar codebook       (TurboQuantMSE)
-  -> MSE reconstruction + QJL residual       (TurboQuantProd)
-  -> packed batch storage                    (batch, bitpack)
-  -> single-head / multi-head KV cache       (kv_cache)
+input vector
+  -> random rotation
+  -> scalar quantization                     (TurboQuantMSE)
+  -> residual sketch for dot products       (TurboQuantProd / QJL)
+  -> packed storage for batches and caches  (batch, bitpack, kv_cache)
 ```
 
-## Examples And Benchmarks
+See [ARCHITECTURE.md](ARCHITECTURE.md) for the module map, invariants, and runbook.
+
+## Benchmarks
+
+Examples:
 
 ```bash
 cargo run --example basic_quantize
@@ -150,72 +174,65 @@ cargo run --example kv_cache
 cargo run --release --example benchmark
 ```
 
-The benchmark example measures reconstruction error, inner-product error, recall@k, throughput, and KV-cache behavior on seeded random inputs. Treat those results as implementation-specific measurements, not as a general production claim.
+Fast CI-style benchmark output:
+
+```bash
+cargo run --release --example benchmark -- --quick --json
+```
+
+The benchmark harness reports reconstruction error, inner-product error, recall@k, throughput, KV-cache behavior, and multi-head scenarios on seeded synthetic inputs.
+
+That benchmark output is useful for regression tracking inside this repository. It is not a claim about end-to-end model quality or production serving throughput.
+
+## Limitations
+
+- Random rotations and QJL projections are dense `d x d` matrices, so memory is `O(d^2)`
+- The crate is single-threaded
+- There is no SIMD path or GPU backend
+- `PolarQuant` is less mature than the TurboQuant paths
+- The library assumes normalization is handled explicitly; it does not learn or infer scale
 
 ## Development
 
 ```bash
+cargo build
 cargo fmt -- --check
 cargo clippy -- -D warnings
 cargo test
 cargo llvm-cov --workspace --summary-only
 cargo audit
-cargo run --example basic_quantize
-cargo run --release --example benchmark -- --quick --json
 ```
 
-CI runs formatting, clippy, tests, docs, line-coverage enforcement, dependency audit, and a quick structured benchmark smoke pass on every push and pull request.
+CI runs formatting, clippy, tests, docs, coverage enforcement, dependency audit, and a quick benchmark smoke job on every push and pull request.
 
 ## Roadmap
 
-### Milestone 1: Adapter Hardening
+### 1. Performance Baseline
 
-Exit criteria:
+- Keep the benchmark story reproducible
+- Remove obvious hot-path allocation waste
+- Track regressions with stable benchmark output
 
-- All public quantized payloads reject malformed lengths and invalid indices.
-- KV-cache append paths remain transactional on failure.
-- README, architecture docs, and agent context stay in sync with the code.
+### 2. Serving-Focused Integration
 
-### Milestone 2: Performance Baseline
-
-Exit criteria:
-
-- Benchmarks are reproducible and documented for the main quantizers.
-- Hot paths are profiled and obvious allocation waste is removed.
-- A stable measurement story exists for regression tracking.
-
-### Milestone 3: Serving-Focused Integration
-
-Exit criteria:
-
-- Memory and throughput constraints are documented against realistic workloads.
-- SIMD and/or accelerator-backed paths exist for the main quantizers.
-- The KV-cache API is validated against real model integration code.
-
-## Known Limitations
-
-- Random rotations and QJL sketches currently use dense `d x d` matrices, so memory is `O(d^2)`.
-- The crate is single-threaded.
-- There is no SIMD or GPU acceleration.
-- `PolarQuant` is included as an experimental alternative and is less mature than the TurboQuant paths.
-- The library currently assumes normalized keys and values; it does not learn or infer scaling.
+- Validate the KV-cache adapters against real model integration code
+- Document practical memory and throughput ceilings
+- Add faster execution paths where the design still makes sense
 
 ## Contributing
 
-See [CONTRIBUTING.md](CONTRIBUTING.md). The most important local checks are:
+See [CONTRIBUTING.md](CONTRIBUTING.md).
 
-```bash
-cargo fmt -- --check
-cargo clippy -- -D warnings
-cargo test
-```
+If you change user-visible behavior, update:
 
-User-visible changes should also update [CHANGELOG.md](CHANGELOG.md).
+- [CHANGELOG.md](CHANGELOG.md)
+- Relevant examples
+- [ARCHITECTURE.md](ARCHITECTURE.md) or [README.md](README.md) when contracts or workflows change
 
 ## Help
 
-- Bug reports and feature requests: <https://github.com/abdelstark/turboquant/issues>
-- Architecture and invariants: [ARCHITECTURE.md](ARCHITECTURE.md)
+- Issues: <https://github.com/abdelstark/turboquant/issues>
+- Architecture notes: [ARCHITECTURE.md](ARCHITECTURE.md)
 - Changelog: [CHANGELOG.md](CHANGELOG.md)
 
 ## License
@@ -224,6 +241,6 @@ MIT. See [LICENSE](LICENSE).
 
 ## References
 
-1. Zandieh, Mirrokni. [*TurboQuant: A Near-Optimal Vector Quantizer for LLM KV Cache*](https://arxiv.org/abs/2504.19874).
-2. [*Quantized Johnson-Lindenstrauss Transform*](https://arxiv.org/abs/2406.03482).
-3. [*PolarQuant: Polar Coordinate Quantization for KV Caches*](https://arxiv.org/abs/2502.02617).
+1. Zandieh, Mirrokni. [*TurboQuant: A Near-Optimal Vector Quantizer for LLM KV Cache*](https://arxiv.org/abs/2504.19874)
+2. [*Quantized Johnson-Lindenstrauss Transform*](https://arxiv.org/abs/2406.03482)
+3. [*PolarQuant: Polar Coordinate Quantization for KV Caches*](https://arxiv.org/abs/2502.02617)

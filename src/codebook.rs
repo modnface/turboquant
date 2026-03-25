@@ -189,7 +189,7 @@ fn simpson_integrate<F>(a: f64, b: f64, n: usize, f: F) -> (f64, f64)
 where
     F: Fn(f64) -> (f64, f64),
 {
-    let n = if n % 2 == 0 { n } else { n + 1 };
+    let n = if n.is_multiple_of(2) { n } else { n + 1 };
     let h = (b - a) / n as f64;
     let (f0, g0) = f(a);
     let (fn_, gn) = f(b);

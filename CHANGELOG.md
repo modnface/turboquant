@@ -13,6 +13,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Added a structured benchmark report generator with `--quick` and `--json` modes for reproducible baseline measurements.
 - Added CI jobs for line coverage enforcement, dependency auditing, and benchmark smoke reporting.
 
+### Changed
+
+- Upgraded `nalgebra` to `0.34.1` and raised the crate MSRV and CI floor to Rust `1.87.0`.
+
 ### Fixed
 
 - Rejected out-of-range packed quantization indices instead of silently masking them.
@@ -23,7 +27,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Documentation
 
-- Rewrote the README to document project status, input contracts, roadmap, limitations, and support channels.
+- Reworked the README into a tighter library front page with cleaner workflow docs, sharper status language, and clearer benchmark guidance.
 - Added an architecture and runbook document for contributors and operators.
 - Refreshed agent guidance to match the current repository, command set, and CI quality gates.
 

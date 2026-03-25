@@ -15,8 +15,8 @@ TurboQuant is a Rust library for research-grade vector quantization of normalize
 | Layer | Technology | Version |
 |-------|------------|---------|
 | Language | Rust | 2021 edition |
-| Toolchain floor | rustc | 1.86.0 (covered by CI) |
-| Linear algebra | nalgebra | 0.33 |
+| Toolchain floor | rustc | 1.87.0 (covered by CI) |
+| Linear algebra | nalgebra | 0.34.1 |
 | RNG / distributions | rand, rand_distr | 0.8, 0.4 |
 | Errors | thiserror | 2 |
 | Serialization | serde | 1 |
