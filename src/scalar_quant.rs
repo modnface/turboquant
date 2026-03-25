@@ -5,7 +5,7 @@ use crate::error::{Result, TurboQuantError};
 
 /// A scalar quantizer backed by a Lloyd-Max codebook optimized for the
 /// coordinate distribution of unit-sphere vectors.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScalarQuantizer {
     pub codebook: Codebook,
 }

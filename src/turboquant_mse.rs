@@ -230,4 +230,45 @@ mod tests {
         // 4-bit quantization → 8x compression over f32
         assert!((q.compression_ratio() - 8.0).abs() < 0.01);
     }
+
+    #[test]
+    fn test_with_codebook() {
+        let dim = 64;
+        let tq_orig = TurboQuantMSE::new(dim, 4, 42).unwrap();
+        let codebook = tq_orig.codebook().clone();
+
+        // Create a new quantizer sharing the same codebook but different seed
+        let tq_shared = TurboQuantMSE::with_codebook(dim, codebook, 99).unwrap();
+        assert_eq!(tq_shared.dim, dim);
+        assert_eq!(tq_shared.bit_width, 4);
+
+        // Should produce valid quantization
+        let x = random_unit_vector(dim, 1);
+        let q = tq_shared.quantize(&x).unwrap();
+        assert_eq!(q.indices.len(), dim);
+        let recon = tq_shared.dequantize(&q).unwrap();
+        assert_eq!(recon.len(), dim);
+    }
+
+    #[test]
+    fn test_dequantize_dimension_mismatch() {
+        let tq = TurboQuantMSE::new(64, 4, 42).unwrap();
+        let wrong_q = QuantizedVector {
+            indices: vec![0; 128],
+            bit_width: 4,
+            dim: 128,
+        };
+        assert!(tq.dequantize(&wrong_q).is_err());
+    }
+
+    #[test]
+    fn test_invalid_dimension_zero() {
+        assert!(TurboQuantMSE::new(0, 4, 1).is_err());
+    }
+
+    #[test]
+    fn test_invalid_bit_width() {
+        assert!(TurboQuantMSE::new(64, 0, 1).is_err());
+        assert!(TurboQuantMSE::new(64, 9, 1).is_err());
+    }
 }

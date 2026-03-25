@@ -1,3 +1,5 @@
+use serde::{Deserialize, Serialize};
+
 use crate::batch::{
     batch_attention_scores_mse, batch_dequantize_mse, batch_estimate_inner_products,
     batch_quantize_mse, batch_quantize_prod, BatchQuantizedMSE, BatchQuantizedProd,
@@ -7,7 +9,7 @@ use crate::turboquant_mse::TurboQuantMSE;
 use crate::turboquant_prod::TurboQuantProd;
 
 /// Quantization strategy for the KV cache.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum QuantStrategy {
     /// MSE-optimal quantization (best for reconstruction).
     MSE,
@@ -118,6 +120,7 @@ enum QuantizedKeys {
 /// let values: Vec<Vec<f64>> = vec![normalize(&vec![1.0; 64]).unwrap()];
 /// cache.append(&keys, &values).unwrap();
 /// ```
+#[derive(Debug)]
 pub struct QuantizedKVCache {
     /// Configuration.
     config: KVCacheConfig,
@@ -484,6 +487,7 @@ impl MultiHeadConfig {
 ///     .collect();
 /// cache.append_all(&keys, &values).unwrap();
 /// ```
+#[derive(Debug)]
 pub struct MultiHeadKVCache {
     heads: Vec<QuantizedKVCache>,
     config: MultiHeadConfig,
@@ -661,6 +665,7 @@ pub struct MultiHeadCacheStats {
 mod tests {
     use super::*;
     use crate::utils::{inner_product, normalize};
+    use serde_json;
 
     fn random_unit_vectors(dim: usize, count: usize, seed: u64) -> Vec<Vec<f64>> {
         use rand::SeedableRng;
@@ -1253,6 +1258,86 @@ mod tests {
         let good_key = random_unit_vectors(64, 1, 1).into_iter().next().unwrap();
         let bad_val = vec![0.0; 32];
         assert!(cache.push_token(&good_key, &bad_val).is_err());
+    }
+
+    #[test]
+    fn test_multi_head_zero_heads() {
+        let config = MultiHeadConfig::new(
+            0,
+            KVCacheConfig::new(32).with_key_strategy(QuantStrategy::MSE),
+        );
+        assert!(MultiHeadKVCache::new(config).is_err());
+    }
+
+    #[test]
+    fn test_kv_cache_invalid_dimension() {
+        let config = KVCacheConfig::new(0);
+        assert!(QuantizedKVCache::new(config).is_err());
+    }
+
+    #[test]
+    fn test_kv_cache_keys_values_length_mismatch() {
+        let config = KVCacheConfig::new(64).with_key_strategy(QuantStrategy::MSE);
+        let mut cache = QuantizedKVCache::new(config).unwrap();
+        let keys = random_unit_vectors(64, 3, 1);
+        let vals = random_unit_vectors(64, 5, 2); // different count
+        assert!(cache.append(&keys, &vals).is_err());
+    }
+
+    #[test]
+    fn test_multi_head_head_count_mismatch() {
+        let config = MultiHeadConfig::new(
+            2,
+            KVCacheConfig::new(32).with_key_strategy(QuantStrategy::MSE),
+        );
+        let mut cache = MultiHeadKVCache::new(config).unwrap();
+
+        // Wrong number of heads in keys
+        let keys: Vec<Vec<Vec<f64>>> = (0..3) // 3 heads, expected 2
+            .map(|h| random_unit_vectors(32, 2, h as u64))
+            .collect();
+        let vals: Vec<Vec<Vec<f64>>> = (0..2)
+            .map(|h| random_unit_vectors(32, 2, 10 + h as u64))
+            .collect();
+        assert!(cache.append_all(&keys, &vals).is_err());
+    }
+
+    #[test]
+    fn test_kv_cache_debug_trait() {
+        let config = KVCacheConfig::new(32).with_key_strategy(QuantStrategy::MSE);
+        let cache = QuantizedKVCache::new(config).unwrap();
+        // Should compile — verifies Debug is implemented
+        let _debug_str = format!("{:?}", cache);
+    }
+
+    #[test]
+    fn test_multi_head_debug_trait() {
+        let config = MultiHeadConfig::new(
+            2,
+            KVCacheConfig::new(32).with_key_strategy(QuantStrategy::MSE),
+        );
+        let cache = MultiHeadKVCache::new(config).unwrap();
+        let _debug_str = format!("{:?}", cache);
+    }
+
+    #[test]
+    fn test_quant_strategy_serde() {
+        let strategy = QuantStrategy::Prod;
+        let json = serde_json::to_string(&strategy).unwrap();
+        let deser: QuantStrategy = serde_json::from_str(&json).unwrap();
+        assert_eq!(strategy, deser);
+    }
+
+    #[test]
+    fn test_multi_head_head_access() {
+        let config = MultiHeadConfig::new(
+            4,
+            KVCacheConfig::new(32).with_key_strategy(QuantStrategy::MSE),
+        );
+        let cache = MultiHeadKVCache::new(config).unwrap();
+        assert!(cache.head(0).is_some());
+        assert!(cache.head(3).is_some());
+        assert!(cache.head(4).is_none());
     }
 
     #[test]

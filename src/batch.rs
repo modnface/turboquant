@@ -515,4 +515,94 @@ mod tests {
         let avg_err = batch_ip_error(&tq, &vectors, query).unwrap();
         assert!(avg_err < 0.5, "avg IP error {} too large", avg_err);
     }
+
+    #[test]
+    fn test_batch_mse_extend_dimension_mismatch() {
+        let tq64 = TurboQuantMSE::new(64, 4, 1).unwrap();
+        let vecs64 = random_unit_vectors(64, 3, 1);
+        let mut batch64 = batch_quantize_mse(&tq64, &vecs64).unwrap();
+
+        let tq32 = TurboQuantMSE::new(32, 4, 1).unwrap();
+        let vecs32 = random_unit_vectors(32, 3, 2);
+        let batch32 = batch_quantize_mse(&tq32, &vecs32).unwrap();
+
+        assert!(batch64.extend(&batch32).is_err());
+    }
+
+    #[test]
+    fn test_batch_prod_extend_dimension_mismatch() {
+        let tq64 = TurboQuantProd::new(64, 3, 1).unwrap();
+        let vecs64 = random_unit_vectors(64, 3, 1);
+        let mut batch64 = batch_quantize_prod(&tq64, &vecs64).unwrap();
+
+        let tq32 = TurboQuantProd::new(32, 3, 1).unwrap();
+        let vecs32 = random_unit_vectors(32, 3, 2);
+        let batch32 = batch_quantize_prod(&tq32, &vecs32).unwrap();
+
+        assert!(batch64.extend(&batch32).is_err());
+    }
+
+    #[test]
+    fn test_batch_drain_front() {
+        let dim = 64;
+        let vecs = random_unit_vectors(dim, 10, 1);
+        let tq = TurboQuantMSE::new(dim, 4, 1).unwrap();
+        let mut batch = batch_quantize_mse(&tq, &vecs).unwrap();
+
+        assert_eq!(batch.len(), 10);
+        batch.drain_front(3);
+        assert_eq!(batch.len(), 7);
+
+        // Drain more than available
+        batch.drain_front(100);
+        assert_eq!(batch.len(), 0);
+        assert!(batch.is_empty());
+    }
+
+    #[test]
+    fn test_batch_prod_drain_front() {
+        let dim = 64;
+        let vecs = random_unit_vectors(dim, 8, 1);
+        let tq = TurboQuantProd::new(dim, 3, 1).unwrap();
+        let mut batch = batch_quantize_prod(&tq, &vecs).unwrap();
+
+        assert_eq!(batch.len(), 8);
+        batch.drain_front(5);
+        assert_eq!(batch.len(), 3);
+    }
+
+    #[test]
+    fn test_batch_empty_mse_and_ip_error() {
+        let tq_mse = TurboQuantMSE::new(64, 4, 1).unwrap();
+        assert_eq!(batch_mse(&tq_mse, &[]).unwrap(), 0.0);
+
+        let tq_prod = TurboQuantProd::new(64, 3, 1).unwrap();
+        let query = &random_unit_vectors(64, 1, 1)[0];
+        assert_eq!(batch_ip_error(&tq_prod, &[], query).unwrap(), 0.0);
+    }
+
+    #[test]
+    fn test_batch_attention_scores_dim_mismatch() {
+        let dim = 64;
+        let vecs = random_unit_vectors(dim, 5, 1);
+        let tq = TurboQuantMSE::new(dim, 4, 1).unwrap();
+        let batch = batch_quantize_mse(&tq, &vecs).unwrap();
+
+        let bad_query = vec![0.0; 32];
+        assert!(batch_attention_scores_mse(&tq, &batch, &bad_query).is_err());
+    }
+
+    #[test]
+    fn test_batch_stats_prod() {
+        let dim = 64;
+        let vecs = random_unit_vectors(dim, 5, 1);
+        let tq = TurboQuantProd::new(dim, 3, 1).unwrap();
+        let batch = batch_quantize_prod(&tq, &vecs).unwrap();
+
+        let stats = BatchStats::from_prod_batch(&batch);
+        assert_eq!(stats.count, 5);
+        assert_eq!(stats.dim, 64);
+        assert!(stats.total_bytes > 0);
+        assert!(stats.compression_ratio > 1.0);
+    }
 }

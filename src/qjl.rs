@@ -244,4 +244,49 @@ mod tests {
         let x = vec![0.0; 32]; // wrong dim
         assert!(qjl.quantize(&x).is_err());
     }
+
+    #[test]
+    fn test_invalid_dimension_zero() {
+        assert!(QJL::new(0, 1).is_err());
+    }
+
+    #[test]
+    fn test_dequantize_dimension_mismatch() {
+        let qjl = QJL::new(16, 1).unwrap();
+        let bad_q = QJLQuantized {
+            signs: vec![true; 32],
+            residual_norm: 1.0,
+            dim: 32,
+        };
+        assert!(qjl.dequantize(&bad_q).is_err());
+    }
+
+    #[test]
+    fn test_estimate_inner_product_dimension_mismatch() {
+        let qjl = QJL::new(16, 1).unwrap();
+        let x = random_unit_vector(16, 1);
+        let q = qjl.quantize(&x).unwrap();
+
+        // Wrong query dimension
+        let bad_y = vec![0.0; 32];
+        assert!(qjl.estimate_inner_product(&q, &bad_y).is_err());
+
+        // Wrong quantized dimension
+        let bad_q = QJLQuantized {
+            signs: vec![true; 32],
+            residual_norm: 1.0,
+            dim: 32,
+        };
+        let y = random_unit_vector(16, 2);
+        assert!(qjl.estimate_inner_product(&bad_q, &y).is_err());
+    }
+
+    #[test]
+    fn test_qjl_bits_count() {
+        let qjl = QJL::new(64, 1).unwrap();
+        let x = random_unit_vector(64, 1);
+        let q = qjl.quantize(&x).unwrap();
+        // 64 sign bits + 32 bits for norm
+        assert_eq!(q.bits(), 96);
+    }
 }
