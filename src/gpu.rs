@@ -12,6 +12,9 @@ use crate::utils::validate_unit_vector;
 type GpuBackend = Wgpu<f32, i32>;
 type FloatTensor<const D: usize> = Tensor<GpuBackend, D>;
 type IntTensor<const D: usize> = Tensor<GpuBackend, D, Int>;
+type QuantizedIndexRows = Vec<Vec<u8>>;
+type ReconstructedRows = Vec<Vec<f64>>;
+type QuantizedWithReconstruction = (QuantizedIndexRows, ReconstructedRows);
 
 pub struct WgpuMseBatchRunner {
     device: WgpuDevice,
@@ -78,7 +81,7 @@ impl WgpuMseBatchRunner {
         &self,
         quantizer: &TurboQuantMSE,
         vectors: &[Vec<f64>],
-    ) -> Result<(Vec<Vec<u8>>, Vec<Vec<f64>>)> {
+    ) -> Result<QuantizedWithReconstruction> {
         validate_vectors(quantizer, vectors)?;
         if vectors.is_empty() {
             return Ok((Vec::new(), Vec::new()));
@@ -140,6 +143,19 @@ impl WgpuMseBatchRunner {
         keys: &BatchQuantizedMSE,
         query: &[f64],
     ) -> Result<Vec<f64>> {
+        keys.validate_layout()?;
+        if keys.dim != quantizer.dim {
+            return Err(TurboQuantError::DimensionMismatch {
+                expected: quantizer.dim,
+                got: keys.dim,
+            });
+        }
+        if keys.bit_width != quantizer.bit_width {
+            return Err(TurboQuantError::BitWidthMismatch {
+                expected: quantizer.bit_width,
+                got: keys.bit_width,
+            });
+        }
         if query.len() != quantizer.dim {
             return Err(TurboQuantError::DimensionMismatch {
                 expected: quantizer.dim,
@@ -276,6 +292,26 @@ pub fn batch_estimate_inner_products_wgpu(
     batch: &BatchQuantizedProd,
     query: &[f64],
 ) -> Result<Vec<f64>> {
+    batch.validate_layout()?;
+    if batch.dim != quantizer.dim {
+        return Err(TurboQuantError::DimensionMismatch {
+            expected: quantizer.dim,
+            got: batch.dim,
+        });
+    }
+    if batch.bit_width != quantizer.bit_width {
+        return Err(TurboQuantError::BitWidthMismatch {
+            expected: quantizer.bit_width,
+            got: batch.bit_width,
+        });
+    }
+    if query.len() != quantizer.dim {
+        return Err(TurboQuantError::DimensionMismatch {
+            expected: quantizer.dim,
+            got: query.len(),
+        });
+    }
+
     let runner = WgpuMseBatchRunner::new(quantizer.mse_stage())?;
     let indices = batch
         .packed_mse_indices
@@ -414,4 +450,99 @@ fn flatten_matrix_transpose_rows(matrix: &nalgebra::DMatrix<f64>) -> Vec<f32> {
         }
     }
     flat
+}
+
+#[cfg(test)]
+mod tests {
+    use approx::assert_abs_diff_eq;
+
+    use super::{
+        batch_attention_scores_mse_wgpu, batch_dequantize_mse_wgpu,
+        batch_estimate_inner_products_wgpu, batch_quantize_mse_wgpu, batch_quantize_prod_wgpu,
+    };
+    use crate::batch::{
+        batch_attention_scores_mse, batch_dequantize_mse, batch_estimate_inner_products,
+        batch_quantize_mse, batch_quantize_prod,
+    };
+    use crate::error::TurboQuantError;
+    use crate::turboquant_mse::TurboQuantMSE;
+    use crate::turboquant_prod::TurboQuantProd;
+    use crate::utils::normalize;
+
+    fn random_unit_vectors(dim: usize, count: usize, seed: u64) -> Vec<Vec<f64>> {
+        use rand::SeedableRng;
+        use rand_distr::{Distribution, Normal};
+
+        let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
+        let normal = Normal::new(0.0, 1.0).unwrap();
+        (0..count)
+            .map(|_| {
+                let raw: Vec<f64> = (0..dim).map(|_| normal.sample(&mut rng)).collect();
+                normalize(&raw).unwrap()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn wgpu_mse_roundtrip_matches_cpu() {
+        let dim = 32;
+        let quantizer = TurboQuantMSE::new(dim, 4, 42).unwrap();
+        let vectors = random_unit_vectors(dim, 6, 7);
+        let query = &random_unit_vectors(dim, 1, 99)[0];
+
+        let cpu_batch = batch_quantize_mse(&quantizer, &vectors).unwrap();
+        let gpu_batch = batch_quantize_mse_wgpu(&quantizer, &vectors).unwrap();
+        let cpu_recon = batch_dequantize_mse(&quantizer, &cpu_batch).unwrap();
+        let gpu_recon = batch_dequantize_mse_wgpu(&quantizer, &gpu_batch).unwrap();
+        let cpu_scores = batch_attention_scores_mse(&quantizer, &cpu_batch, query).unwrap();
+        let gpu_scores = batch_attention_scores_mse_wgpu(&quantizer, &gpu_batch, query).unwrap();
+
+        assert_eq!(gpu_batch.len(), cpu_batch.len());
+        assert_eq!(gpu_recon.len(), cpu_recon.len());
+        assert_eq!(gpu_scores.len(), cpu_scores.len());
+
+        for (cpu_row, gpu_row) in cpu_recon.iter().zip(gpu_recon.iter()) {
+            for (cpu_value, gpu_value) in cpu_row.iter().zip(gpu_row.iter()) {
+                assert_abs_diff_eq!(cpu_value, gpu_value, epsilon = 1e-4);
+            }
+        }
+        for (cpu_score, gpu_score) in cpu_scores.iter().zip(gpu_scores.iter()) {
+            assert_abs_diff_eq!(cpu_score, gpu_score, epsilon = 1e-4);
+        }
+    }
+
+    #[test]
+    fn wgpu_prod_scores_match_cpu() {
+        let dim = 32;
+        let quantizer = TurboQuantProd::new(dim, 4, 7).unwrap();
+        let vectors = random_unit_vectors(dim, 6, 3);
+        let query = &random_unit_vectors(dim, 1, 21)[0];
+
+        let cpu_batch = batch_quantize_prod(&quantizer, &vectors).unwrap();
+        let gpu_batch = batch_quantize_prod_wgpu(&quantizer, &vectors).unwrap();
+        let cpu_scores = batch_estimate_inner_products(&quantizer, &cpu_batch, query).unwrap();
+        let gpu_scores = batch_estimate_inner_products_wgpu(&quantizer, &gpu_batch, query).unwrap();
+
+        assert_eq!(gpu_batch.len(), cpu_batch.len());
+        assert_eq!(gpu_scores.len(), cpu_scores.len());
+
+        for (cpu_score, gpu_score) in cpu_scores.iter().zip(gpu_scores.iter()) {
+            assert_abs_diff_eq!(cpu_score, gpu_score, epsilon = 1e-4);
+        }
+    }
+
+    #[test]
+    fn wgpu_prod_rejects_invalid_batch_layout() {
+        let dim = 32;
+        let quantizer = TurboQuantProd::new(dim, 4, 7).unwrap();
+        let vectors = random_unit_vectors(dim, 2, 3);
+        let query = &random_unit_vectors(dim, 1, 21)[0];
+        let mut batch = batch_quantize_prod_wgpu(&quantizer, &vectors).unwrap();
+        batch.packed_qjl_signs[0].pop();
+
+        assert!(matches!(
+            batch_estimate_inner_products_wgpu(&quantizer, &batch, query),
+            Err(TurboQuantError::LengthMismatch { .. })
+        ));
+    }
 }

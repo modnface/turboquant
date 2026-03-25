@@ -22,6 +22,37 @@ pub struct BatchQuantizedMSE {
 }
 
 impl BatchQuantizedMSE {
+    /// Validate that the batch layout is internally consistent.
+    ///
+    /// This is useful after deserializing a batch from untrusted or
+    /// user-provided data before passing it into dequantization or scoring.
+    pub fn validate_layout(&self) -> Result<()> {
+        if self.dim == 0 {
+            return Err(TurboQuantError::InvalidDimension(self.dim));
+        }
+        if !(1..=8).contains(&self.bit_width) {
+            return Err(TurboQuantError::InvalidBitWidth(self.bit_width));
+        }
+
+        for (row_index, packed) in self.packed_indices.iter().enumerate() {
+            if packed.count() != self.dim {
+                return Err(TurboQuantError::LengthMismatch {
+                    context: format!("MSE batch row {row_index} packed index count"),
+                    expected: self.dim,
+                    got: packed.count(),
+                });
+            }
+            if packed.bit_width() != self.bit_width {
+                return Err(TurboQuantError::BitWidthMismatch {
+                    expected: self.bit_width,
+                    got: packed.bit_width(),
+                });
+            }
+        }
+
+        Ok(())
+    }
+
     /// Number of vectors in the batch.
     pub fn len(&self) -> usize {
         self.packed_indices.len()
@@ -108,6 +139,75 @@ pub struct BatchQuantizedProd {
 }
 
 impl BatchQuantizedProd {
+    /// Validate that the batch layout is internally consistent.
+    ///
+    /// This catches malformed serialized payloads before they can trigger
+    /// indexing panics or decode with the wrong bit width.
+    pub fn validate_layout(&self) -> Result<()> {
+        if self.dim == 0 {
+            return Err(TurboQuantError::InvalidDimension(self.dim));
+        }
+        if !(2..=8).contains(&self.bit_width) {
+            return Err(TurboQuantError::InvalidBitWidth(self.bit_width));
+        }
+
+        let row_count = self.packed_mse_indices.len();
+        if self.packed_qjl_signs.len() != row_count {
+            return Err(TurboQuantError::LengthMismatch {
+                context: "Prod batch QJL row count".into(),
+                expected: row_count,
+                got: self.packed_qjl_signs.len(),
+            });
+        }
+        if self.residual_norms.len() != row_count {
+            return Err(TurboQuantError::LengthMismatch {
+                context: "Prod batch residual norm count".into(),
+                expected: row_count,
+                got: self.residual_norms.len(),
+            });
+        }
+
+        let expected_mse_bit_width = self.bit_width - 1;
+        let expected_sign_bytes = self.dim.div_ceil(8);
+
+        for (row_index, packed) in self.packed_mse_indices.iter().enumerate() {
+            if packed.count() != self.dim {
+                return Err(TurboQuantError::LengthMismatch {
+                    context: format!("Prod batch row {row_index} packed MSE index count"),
+                    expected: self.dim,
+                    got: packed.count(),
+                });
+            }
+            if packed.bit_width() != expected_mse_bit_width {
+                return Err(TurboQuantError::BitWidthMismatch {
+                    expected: expected_mse_bit_width,
+                    got: packed.bit_width(),
+                });
+            }
+        }
+
+        for (row_index, packed) in self.packed_qjl_signs.iter().enumerate() {
+            if packed.len() != expected_sign_bytes {
+                return Err(TurboQuantError::LengthMismatch {
+                    context: format!("Prod batch row {row_index} packed QJL byte length"),
+                    expected: expected_sign_bytes,
+                    got: packed.len(),
+                });
+            }
+        }
+
+        for (row_index, residual_norm) in self.residual_norms.iter().enumerate() {
+            if !residual_norm.is_finite() || *residual_norm < 0.0 {
+                return Err(TurboQuantError::InvalidValue {
+                    context: format!("Prod batch residual norm at row {row_index}"),
+                    value: *residual_norm,
+                });
+            }
+        }
+
+        Ok(())
+    }
+
     /// Number of vectors in the batch.
     pub fn len(&self) -> usize {
         self.packed_mse_indices.len()
@@ -253,6 +353,8 @@ pub fn batch_dequantize_mse_with_backend(
     quantizer: &TurboQuantMSE,
     batch: &BatchQuantizedMSE,
 ) -> Result<Vec<Vec<f64>>> {
+    batch.validate_layout()?;
+
     #[cfg(not(feature = "gpu"))]
     let _ = backend;
 
@@ -356,6 +458,8 @@ pub fn batch_estimate_inner_products_with_backend(
     batch: &BatchQuantizedProd,
     query: &[f64],
 ) -> Result<Vec<f64>> {
+    batch.validate_layout()?;
+
     #[cfg(not(feature = "gpu"))]
     let _ = backend;
 
@@ -418,6 +522,8 @@ pub fn batch_attention_scores_mse_with_backend(
     keys: &BatchQuantizedMSE,
     query: &[f64],
 ) -> Result<Vec<f64>> {
+    keys.validate_layout()?;
+
     #[cfg(not(feature = "gpu"))]
     let _ = backend;
 
@@ -809,5 +915,49 @@ mod tests {
 
         let bad_query = vec![0.0; 32];
         assert!(batch_estimate_inner_products(&tq, &batch, &bad_query).is_err());
+    }
+
+    #[test]
+    fn test_batch_dequantize_rejects_packed_bit_width_mismatch() {
+        let dim = 32;
+        let tq = TurboQuantMSE::new(dim, 4, 1).unwrap();
+        let vectors = random_unit_vectors(dim, 2, 1);
+        let mut batch = batch_quantize_mse(&tq, &vectors).unwrap();
+        batch.bit_width = 3;
+
+        assert!(matches!(
+            batch_dequantize_mse(&tq, &batch),
+            Err(TurboQuantError::BitWidthMismatch { .. })
+        ));
+    }
+
+    #[test]
+    fn test_batch_prod_rejects_missing_qjl_rows() {
+        let dim = 32;
+        let tq = TurboQuantProd::new(dim, 3, 1).unwrap();
+        let vectors = random_unit_vectors(dim, 2, 1);
+        let query = &random_unit_vectors(dim, 1, 99)[0];
+        let mut batch = batch_quantize_prod(&tq, &vectors).unwrap();
+        batch.packed_qjl_signs.pop();
+
+        assert!(matches!(
+            batch_estimate_inner_products(&tq, &batch, query),
+            Err(TurboQuantError::LengthMismatch { .. })
+        ));
+    }
+
+    #[test]
+    fn test_batch_prod_rejects_short_sign_buffer() {
+        let dim = 32;
+        let tq = TurboQuantProd::new(dim, 3, 1).unwrap();
+        let vectors = random_unit_vectors(dim, 2, 1);
+        let query = &random_unit_vectors(dim, 1, 99)[0];
+        let mut batch = batch_quantize_prod(&tq, &vectors).unwrap();
+        batch.packed_qjl_signs[0].pop();
+
+        assert!(matches!(
+            batch_estimate_inner_products(&tq, &batch, query),
+            Err(TurboQuantError::LengthMismatch { .. })
+        ));
     }
 }

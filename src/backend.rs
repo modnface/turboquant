@@ -2,11 +2,12 @@ use pulp::{Arch, Simd, WithSimd};
 use serde::{Deserialize, Serialize};
 
 /// Execution backend used by batch helpers and benchmark code.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum ExecutionBackend {
     /// Portable scalar implementation.
     Scalar,
     /// Runtime-dispatched SIMD implementation using `pulp`.
+    #[default]
     Simd,
     /// Optional Burn/WGPU batch path.
     #[cfg(feature = "gpu")]
@@ -30,12 +31,6 @@ impl ExecutionBackend {
         }
 
         false
-    }
-}
-
-impl Default for ExecutionBackend {
-    fn default() -> Self {
-        Self::Simd
     }
 }
 

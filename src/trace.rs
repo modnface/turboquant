@@ -47,7 +47,11 @@ impl KvTrace {
         let values = tensor_to_f64(&tensors, "values")?;
         let queries = tensor_to_f64(&tensors, "queries")?;
         let query_positions = match tensors.tensor("query_positions") {
-            Ok(tensor) => Some(tensor_to_usize(tensor.dtype(), tensor.data())?),
+            Ok(tensor) => Some(tensor_to_usize(
+                "query_positions",
+                tensor.dtype(),
+                tensor.data(),
+            )?),
             Err(_) => None,
         };
 
@@ -67,6 +71,11 @@ impl KvTrace {
                 queries.shape, keys.shape
             )));
         }
+        if num_tokens == 0 && num_queries > 0 {
+            return Err(TurboQuantError::TraceFormat(
+                "queries require at least one key/value token".into(),
+            ));
+        }
 
         let expected_query_positions = num_samples * num_queries;
         let query_positions = if let Some(positions) = query_positions {
@@ -85,6 +94,16 @@ impl KvTrace {
         } else {
             vec![num_tokens.saturating_sub(1); expected_query_positions]
         };
+        if let Some((index, position)) = query_positions
+            .iter()
+            .copied()
+            .enumerate()
+            .find(|(_, position)| *position >= num_tokens)
+        {
+            return Err(TurboQuantError::TraceFormat(format!(
+                "query_positions[{index}] = {position} is out of range for {num_tokens} tokens"
+            )));
+        }
 
         let mut samples = Vec::with_capacity(num_samples);
         for sample_index in 0..num_samples {
@@ -140,6 +159,9 @@ struct TensorDataF64 {
 
 fn normalize_shape(name: &str, shape: &[usize]) -> Result<(usize, usize, usize)> {
     match shape {
+        [_, 0] | [_, _, 0] => Err(TurboQuantError::TraceFormat(format!(
+            "{name} tensor must have non-zero dimension, got {shape:?}"
+        ))),
         [tokens, dim] => Ok((1, *tokens, *dim)),
         [samples, tokens, dim] => Ok((*samples, *tokens, *dim)),
         _ => Err(TurboQuantError::TraceFormat(format!(
@@ -173,24 +195,56 @@ fn tensor_to_f64(tensors: &SafeTensors<'_>, name: &str) -> Result<TensorDataF64>
     Ok(TensorDataF64 { shape, data })
 }
 
-fn tensor_to_usize(dtype: Dtype, data: &[u8]) -> Result<Vec<usize>> {
+fn tensor_to_usize(name: &str, dtype: Dtype, data: &[u8]) -> Result<Vec<usize>> {
     match dtype {
-        Dtype::I32 => Ok(bytemuck::cast_slice::<u8, i32>(data)
+        Dtype::I32 => bytemuck::cast_slice::<u8, i32>(data)
             .iter()
-            .map(|value| *value as usize)
-            .collect()),
-        Dtype::I64 => Ok(bytemuck::cast_slice::<u8, i64>(data)
+            .copied()
+            .enumerate()
+            .map(|(index, value)| {
+                usize::try_from(value).map_err(|_| {
+                    TurboQuantError::TraceFormat(format!(
+                        "{name}[{index}] must be non-negative, got {value}"
+                    ))
+                })
+            })
+            .collect(),
+        Dtype::I64 => bytemuck::cast_slice::<u8, i64>(data)
             .iter()
-            .map(|value| *value as usize)
-            .collect()),
-        Dtype::U32 => Ok(bytemuck::cast_slice::<u8, u32>(data)
+            .copied()
+            .enumerate()
+            .map(|(index, value)| {
+                usize::try_from(value).map_err(|_| {
+                    TurboQuantError::TraceFormat(format!(
+                        "{name}[{index}] must be non-negative, got {value}"
+                    ))
+                })
+            })
+            .collect(),
+        Dtype::U32 => bytemuck::cast_slice::<u8, u32>(data)
             .iter()
-            .map(|value| *value as usize)
-            .collect()),
-        Dtype::U64 => Ok(bytemuck::cast_slice::<u8, u64>(data)
+            .copied()
+            .enumerate()
+            .map(|(index, value)| {
+                usize::try_from(value).map_err(|_| {
+                    TurboQuantError::TraceFormat(format!(
+                        "{name}[{index}] = {value} does not fit in usize"
+                    ))
+                })
+            })
+            .collect(),
+        Dtype::U64 => bytemuck::cast_slice::<u8, u64>(data)
             .iter()
-            .map(|value| *value as usize)
-            .collect()),
+            .copied()
+            .enumerate()
+            .map(|(index, value)| {
+                usize::try_from(value).map_err(|_| {
+                    TurboQuantError::TraceFormat(format!(
+                        "{name}[{index}] = {value} does not fit in usize"
+                    ))
+                })
+            })
+            .collect(),
         other => Err(TurboQuantError::TraceFormat(format!(
             "query_positions tensor must be I32/I64/U32/U64, got {other:?}"
         ))),
@@ -222,17 +276,10 @@ mod tests {
 
     use super::KvTrace;
 
-    #[test]
-    fn load_trace_from_safetensors() {
-        let temp_path = std::env::temp_dir().join(format!(
-            "turboquant-trace-{}.safetensors",
-            std::process::id()
-        ));
-
+    fn write_trace_file(temp_path: &std::path::Path, positions: &[i32]) {
         let keys = vec![1.0f32, 0.0, 0.0, 1.0];
         let values = vec![0.5f32, 0.5, 0.25, 0.75];
         let queries = vec![1.0f32, 0.0, 0.0, 1.0];
-        let positions = vec![0i32, 1];
 
         let tensors = BTreeMap::from([
             (
@@ -249,7 +296,12 @@ mod tests {
             ),
             (
                 "query_positions".to_string(),
-                TensorView::new(Dtype::I32, vec![1, 2], bytemuck::cast_slice(&positions)).unwrap(),
+                TensorView::new(
+                    Dtype::I32,
+                    vec![1, positions.len()],
+                    bytemuck::cast_slice(positions),
+                )
+                .unwrap(),
             ),
         ]);
 
@@ -259,9 +311,18 @@ mod tests {
                 ("model".to_string(), "toy-model".to_string()),
                 ("layer".to_string(), "7".to_string()),
             ])),
-            &temp_path,
+            temp_path,
         )
         .unwrap();
+    }
+
+    #[test]
+    fn load_trace_from_safetensors() {
+        let temp_path = std::env::temp_dir().join(format!(
+            "turboquant-trace-{}.safetensors",
+            std::process::id()
+        ));
+        write_trace_file(&temp_path, &[0, 1]);
 
         let trace = KvTrace::load(&temp_path).unwrap();
         std::fs::remove_file(&temp_path).unwrap();
@@ -272,5 +333,41 @@ mod tests {
         assert_eq!(trace.metadata.layer, Some(7));
         assert_eq!(trace.samples[0].keys.len(), 2);
         assert_eq!(trace.samples[0].query_positions, vec![0, 1]);
+    }
+
+    #[test]
+    fn load_trace_rejects_negative_query_positions() {
+        let temp_path = std::env::temp_dir().join(format!(
+            "turboquant-trace-negative-{}.safetensors",
+            std::process::id()
+        ));
+        write_trace_file(&temp_path, &[-1, 1]);
+
+        let error = KvTrace::load(&temp_path).unwrap_err();
+        std::fs::remove_file(&temp_path).unwrap();
+
+        assert!(matches!(
+            error,
+            crate::error::TurboQuantError::TraceFormat(_)
+        ));
+        assert!(error.to_string().contains("non-negative"));
+    }
+
+    #[test]
+    fn load_trace_rejects_query_positions_past_token_count() {
+        let temp_path = std::env::temp_dir().join(format!(
+            "turboquant-trace-oob-{}.safetensors",
+            std::process::id()
+        ));
+        write_trace_file(&temp_path, &[0, 2]);
+
+        let error = KvTrace::load(&temp_path).unwrap_err();
+        std::fs::remove_file(&temp_path).unwrap();
+
+        assert!(matches!(
+            error,
+            crate::error::TurboQuantError::TraceFormat(_)
+        ));
+        assert!(error.to_string().contains("out of range"));
     }
 }

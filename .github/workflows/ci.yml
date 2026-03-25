@@ -40,13 +40,16 @@ jobs:
         run: cargo fmt -- --check
 
       - name: Clippy
-        run: cargo clippy -- -D warnings
+        run: cargo clippy --all-targets --all-features -- -D warnings
 
       - name: Run tests
-        run: cargo test
+        run: cargo test --all-features
+
+      - name: Check examples
+        run: cargo check --examples --all-features
 
       - name: Build docs
-        run: cargo doc --no-deps
+        run: cargo doc --all-features --no-deps
 
   coverage:
     name: Coverage

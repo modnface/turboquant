@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use std::time::Instant;
 
-use clap::Parser;
+use clap::{Parser, ValueEnum};
 use serde::Serialize;
 use turboquant::backend::{sum_squared_error, weighted_sum_in_place, ExecutionBackend};
 use turboquant::batch::{
@@ -18,6 +18,7 @@ use turboquant::trace::KvTrace;
 use turboquant::turboquant_mse::TurboQuantMSE;
 use turboquant::turboquant_prod::{ProdQuantized, TurboQuantProd};
 use turboquant::utils::{inner_product, normalize};
+use turboquant::TurboQuantError;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -28,8 +29,8 @@ struct Args {
     quick: bool,
     #[arg(long)]
     json: bool,
-    #[arg(long, default_value = "simd")]
-    backend: String,
+    #[arg(long, value_enum, default_value_t = BackendArg::Simd)]
+    backend: BackendArg,
     #[arg(long, default_value_t = 4)]
     bits: u8,
     #[arg(long, default_value_t = 42)]
@@ -38,6 +39,25 @@ struct Args {
     trace: Option<PathBuf>,
     #[arg(long, default_value_t = 0)]
     max_queries: usize,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum BackendArg {
+    Scalar,
+    Simd,
+    #[cfg(feature = "gpu")]
+    Wgpu,
+}
+
+impl BackendArg {
+    fn into_execution_backend(self) -> ExecutionBackend {
+        match self {
+            Self::Scalar => ExecutionBackend::Scalar,
+            Self::Simd => ExecutionBackend::Simd,
+            #[cfg(feature = "gpu")]
+            Self::Wgpu => ExecutionBackend::Wgpu,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -183,29 +203,26 @@ impl MetricsAccumulator {
     }
 }
 
-fn main() {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
-    let backend = parse_backend(&args.backend);
+    let backend = args.backend.into_execution_backend();
 
     let mut workloads = synthetic_workloads(args.quick, args.seed);
     if let Some(path) = &args.trace {
-        workloads.push(load_trace_workload(path).unwrap());
+        workloads.push(load_trace_workload(path)?);
     }
 
     let mut rows = Vec::new();
     for workload in &workloads {
         for algorithm in [Algorithm::Mse, Algorithm::Prod, Algorithm::Polar] {
-            rows.push(
-                evaluate_workload(
-                    workload,
-                    algorithm,
-                    backend,
-                    args.bits,
-                    args.seed,
-                    args.max_queries,
-                )
-                .unwrap(),
-            );
+            rows.push(evaluate_workload(
+                workload,
+                algorithm,
+                backend,
+                args.bits,
+                args.seed,
+                args.max_queries,
+            )?);
         }
     }
 
@@ -217,33 +234,12 @@ fn main() {
     };
 
     if args.json {
-        println!("{}", serde_json::to_string_pretty(&report).unwrap());
+        println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
         print_report(&report);
     }
-}
 
-fn parse_backend(value: &str) -> ExecutionBackend {
-    match value {
-        "scalar" => ExecutionBackend::Scalar,
-        "simd" => ExecutionBackend::Simd,
-        #[cfg(feature = "gpu")]
-        "wgpu" => ExecutionBackend::Wgpu,
-        other => panic!(
-            "unsupported backend {other}; use scalar, simd{}",
-            gpu_suffix()
-        ),
-    }
-}
-
-#[cfg(feature = "gpu")]
-fn gpu_suffix() -> &'static str {
-    ", or wgpu"
-}
-
-#[cfg(not(feature = "gpu"))]
-fn gpu_suffix() -> &'static str {
-    ""
+    Ok(())
 }
 
 fn synthetic_workloads(quick: bool, seed: u64) -> Vec<EvalWorkload> {
@@ -469,8 +465,19 @@ fn evaluate_workload(
         let query_limit = max_queries_per_sample(sample.queries.len(), max_queries);
         for query_index in 0..query_limit {
             query_count += 1;
-            let position =
-                sample.query_positions[query_index].min(sample.keys.len().saturating_sub(1));
+            let position = *sample.query_positions.get(query_index).ok_or_else(|| {
+                TurboQuantError::LengthMismatch {
+                    context: "benchmark query position count".into(),
+                    expected: query_limit,
+                    got: sample.query_positions.len(),
+                }
+            })?;
+            if position >= sample.keys.len() {
+                return Err(TurboQuantError::TraceFormat(format!(
+                    "query position {position} is out of range for sample with {} keys",
+                    sample.keys.len()
+                )));
+            }
             let prefix_len = position + 1;
             let exact_scores =
                 attention_scores_exact(&sample.keys[..prefix_len], &sample.queries[query_index]);
@@ -594,21 +601,39 @@ impl PreparedKeys {
                 Ok(Some(average_squared_error(exact_keys, reconstructed, dim)))
             }
             Self::Prod { batch } => {
+                if batch.len() != exact_keys.len() {
+                    return Err(TurboQuantError::LengthMismatch {
+                        context: "benchmark Prod key count".into(),
+                        expected: batch.len(),
+                        got: exact_keys.len(),
+                    });
+                }
+
                 let mut total = 0.0;
-                for index in 0..batch.len() {
+                for (index, exact_key) in exact_keys.iter().take(batch.len()).enumerate() {
                     let quantized = ProdQuantized {
-                        mse_indices: batch.unpack_mse_indices(index).unwrap(),
-                        qjl_signs: batch.unpack_qjl_signs(index).unwrap(),
-                        residual_norm: batch.residual_norm(index).unwrap(),
+                        mse_indices: batch.unpack_mse_indices(index).ok_or_else(|| {
+                            TurboQuantError::Internal(format!(
+                                "missing packed MSE row {index} in benchmark batch"
+                            ))
+                        })?,
+                        qjl_signs: batch.unpack_qjl_signs(index).ok_or_else(|| {
+                            TurboQuantError::Internal(format!(
+                                "missing packed QJL row {index} in benchmark batch"
+                            ))
+                        })?,
+                        residual_norm: batch.residual_norm(index).ok_or_else(|| {
+                            TurboQuantError::Internal(format!(
+                                "missing residual norm row {index} in benchmark batch"
+                            ))
+                        })?,
                         bit_width: batch.bit_width,
                         dim: batch.dim,
                     };
                     let reconstructed = prod_quantizer.dequantize(&quantized)?;
-                    total += sum_squared_error(
-                        ExecutionBackend::default(),
-                        &exact_keys[index],
-                        &reconstructed,
-                    ) / dim as f64;
+                    total +=
+                        sum_squared_error(ExecutionBackend::default(), exact_key, &reconstructed)
+                            / dim as f64;
                 }
                 Ok(Some(average(total, batch.len())))
             }
@@ -625,7 +650,9 @@ fn score_mse(
 ) -> turboquant::Result<Vec<f64>> {
     #[cfg(feature = "gpu")]
     if matches!(backend, ExecutionBackend::Wgpu) {
-        return runner.unwrap().attention_scores(quantizer, batch, query);
+        let runner = runner
+            .ok_or_else(|| TurboQuantError::UnsupportedBackend("WGPU runner unavailable".into()))?;
+        return runner.attention_scores(quantizer, batch, query);
     }
 
     batch_attention_scores_mse_with_backend(backend, quantizer, batch, query)
@@ -641,17 +668,31 @@ fn score_prod(
     #[cfg(feature = "gpu")]
     if matches!(backend, ExecutionBackend::Wgpu) {
         let mse_indices = (0..batch.len())
-            .map(|index| batch.unpack_mse_indices(index).unwrap())
-            .collect::<Vec<_>>();
-        let mut scores = runner
-            .unwrap()
-            .mse_stage_scores_from_indices(&mse_indices, query)?;
+            .map(|index| {
+                batch.unpack_mse_indices(index).ok_or_else(|| {
+                    TurboQuantError::Internal(format!(
+                        "missing packed MSE row {index} in benchmark batch"
+                    ))
+                })
+            })
+            .collect::<turboquant::Result<Vec<_>>>()?;
+        let runner = runner
+            .ok_or_else(|| TurboQuantError::UnsupportedBackend("WGPU runner unavailable".into()))?;
+        let mut scores = runner.mse_stage_scores_from_indices(&mse_indices, query)?;
 
         for (index, score) in scores.iter_mut().enumerate() {
             let correction = quantizer.qjl_stage().estimate_inner_product(
                 &QJLQuantized {
-                    signs: batch.unpack_qjl_signs(index).unwrap(),
-                    residual_norm: batch.residual_norm(index).unwrap(),
+                    signs: batch.unpack_qjl_signs(index).ok_or_else(|| {
+                        TurboQuantError::Internal(format!(
+                            "missing packed QJL row {index} in benchmark batch"
+                        ))
+                    })?,
+                    residual_norm: batch.residual_norm(index).ok_or_else(|| {
+                        TurboQuantError::Internal(format!(
+                            "missing residual norm row {index} in benchmark batch"
+                        ))
+                    })?,
                     dim: batch.dim,
                 },
                 query,
@@ -720,11 +761,7 @@ fn recall_at_k(exact: &[f64], approx: &[f64], k: usize) -> f64 {
 
 fn top_k_indices(values: &[f64], k: usize) -> Vec<usize> {
     let mut indices: Vec<usize> = (0..values.len()).collect();
-    indices.sort_by(|left, right| {
-        values[*right]
-            .partial_cmp(&values[*left])
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
+    indices.sort_by(|left, right| values[*right].total_cmp(&values[*left]));
     indices.truncate(k);
     indices
 }
