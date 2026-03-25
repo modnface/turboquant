@@ -19,10 +19,11 @@ rand_distr = "0.4"
 num-traits = "0.2"
 thiserror = "2"
 serde = { version = "1", features = ["derive"] }
-nalgebra = "0.33"
+nalgebra = { version = "0.33", features = ["serde-serialize"] }
 
 [dev-dependencies]
 approx = "0.5"
+serde_json = "1"
 
 [[example]]
 name = "basic_quantize"

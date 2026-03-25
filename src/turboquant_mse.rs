@@ -39,6 +39,7 @@ impl QuantizedVector {
 /// under the Beta distribution, making scalar quantization near-optimal.
 ///
 /// Theoretical MSE bound: Δ_MSE(b) ≈ √3·π/2 · 1/4^b
+#[derive(Serialize, Deserialize)]
 pub struct TurboQuantMSE {
     rotation: RandomRotation,
     quantizer: ScalarQuantizer,

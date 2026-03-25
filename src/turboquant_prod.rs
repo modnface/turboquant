@@ -49,6 +49,7 @@ impl ProdQuantized {
 ///   Δ_IP(b, ‖y‖) = √3 · π² · ‖y‖² / (d · 4^b)
 ///
 /// This is tighter than pure MSE quantization for inner product tasks.
+#[derive(Serialize, Deserialize)]
 pub struct TurboQuantProd {
     /// Stage 1: MSE-optimal quantizer using (b-1) bits.
     mse_stage: TurboQuantMSE,
