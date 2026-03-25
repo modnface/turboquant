@@ -36,6 +36,7 @@ fn main() {
     bench_prod_accuracy();
     bench_polar_accuracy();
     bench_quantize_throughput();
+    bench_recall_at_k();
     bench_kv_cache_incremental();
     bench_multi_head_attention();
 
@@ -223,6 +224,181 @@ fn bench_quantize_throughput() {
         );
     }
     println!();
+}
+
+/// Benchmark Recall@k for approximate nearest neighbor search.
+///
+/// Mirrors the GloVe vector search benchmark from the TurboQuant paper:
+/// quantize a database of vectors, find top-k neighbors using estimated
+/// inner products, and measure how many true top-k neighbors are recovered.
+fn bench_recall_at_k() {
+    println!("--- Recall@k: Approximate Nearest Neighbor Search ---\n");
+
+    let dim = 128;
+    let db_size = 500;
+    let num_queries = 50;
+    let ks = [1, 5, 10];
+
+    let database = random_unit_vectors(dim, db_size, 42);
+    let queries = random_unit_vectors(dim, num_queries, 99);
+
+    println!(
+        "  Database: {} vectors, dim={}, {} queries\n",
+        db_size, dim, num_queries
+    );
+    println!(
+        "  {:>20} {:>4}  {:>10} {:>10} {:>10}",
+        "method", "bits", "R@1", "R@5", "R@10"
+    );
+    println!(
+        "  {:-<20} {:-<4}  {:-<10} {:-<10} {:-<10}",
+        "", "", "", "", ""
+    );
+
+    // Compute ground truth: exact top-k for each query
+    let ground_truth: Vec<Vec<usize>> = queries
+        .iter()
+        .map(|q| {
+            let mut scored: Vec<(usize, f64)> = database
+                .iter()
+                .enumerate()
+                .map(|(i, v)| (i, inner_product(q, v)))
+                .collect();
+            scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+            scored.iter().map(|(i, _)| *i).collect()
+        })
+        .collect();
+
+    // TurboQuantMSE: reconstruct and compute exact IP on reconstructed vectors
+    for &bits in &[2u8, 3, 4] {
+        let tq = TurboQuantMSE::new(dim, bits, 42).unwrap();
+        let quantized_db: Vec<_> = database.iter().map(|v| tq.quantize(v).unwrap()).collect();
+        let reconstructed_db: Vec<_> = quantized_db
+            .iter()
+            .map(|q| tq.dequantize(q).unwrap())
+            .collect();
+
+        let recalls = compute_recalls(&queries, &reconstructed_db, &ground_truth, &ks, |q, v| {
+            inner_product(q, v)
+        });
+        println!(
+            "  {:>20} {:>4}  {:>10.4} {:>10.4} {:>10.4}",
+            "TurboQuantMSE", bits, recalls[0], recalls[1], recalls[2]
+        );
+    }
+
+    // TurboQuantProd: use estimated inner product directly
+    for &bits in &[3u8, 4] {
+        let tq = TurboQuantProd::new(dim, bits, 42).unwrap();
+        let quantized_db: Vec<_> = database.iter().map(|v| tq.quantize(v).unwrap()).collect();
+
+        let recalls = compute_recalls_prod(&queries, &quantized_db, &ground_truth, &ks, &tq);
+        println!(
+            "  {:>20} {:>4}  {:>10.4} {:>10.4} {:>10.4}",
+            "TurboQuantProd", bits, recalls[0], recalls[1], recalls[2]
+        );
+    }
+
+    // PolarQuant
+    for &bits in &[4u8, 8] {
+        let pq = PolarQuant::new(dim, 42, bits).unwrap();
+        let reconstructed_db: Vec<_> = database
+            .iter()
+            .map(|v| {
+                let q = pq.quantize(v).unwrap();
+                pq.dequantize(&q).unwrap()
+            })
+            .collect();
+
+        let recalls = compute_recalls(&queries, &reconstructed_db, &ground_truth, &ks, |q, v| {
+            inner_product(q, v)
+        });
+        println!(
+            "  {:>20} {:>4}  {:>10.4} {:>10.4} {:>10.4}",
+            "PolarQuant", bits, recalls[0], recalls[1], recalls[2]
+        );
+    }
+
+    println!();
+}
+
+/// Compute Recall@k for a set of queries against reconstructed database vectors.
+fn compute_recalls<F>(
+    queries: &[Vec<f64>],
+    reconstructed_db: &[Vec<f64>],
+    ground_truth: &[Vec<usize>],
+    ks: &[usize],
+    score_fn: F,
+) -> Vec<f64>
+where
+    F: Fn(&[f64], &[f64]) -> f64,
+{
+    let num_queries = queries.len();
+    let max_k = *ks.iter().max().unwrap();
+
+    let mut recalls = vec![0.0f64; ks.len()];
+
+    for (qi, query) in queries.iter().enumerate() {
+        let mut scored: Vec<(usize, f64)> = reconstructed_db
+            .iter()
+            .enumerate()
+            .map(|(i, v)| (i, score_fn(query, v)))
+            .collect();
+        scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+
+        let approx_top: Vec<usize> = scored.iter().take(max_k).map(|(i, _)| *i).collect();
+
+        for (ki, &k) in ks.iter().enumerate() {
+            let true_top_k: std::collections::HashSet<usize> =
+                ground_truth[qi].iter().take(k).copied().collect();
+            let found = approx_top
+                .iter()
+                .take(k)
+                .filter(|i| true_top_k.contains(i))
+                .count();
+            recalls[ki] += found as f64 / k as f64;
+        }
+    }
+
+    recalls.iter().map(|r| r / num_queries as f64).collect()
+}
+
+/// Compute Recall@k using TurboQuantProd's estimated inner product.
+fn compute_recalls_prod(
+    queries: &[Vec<f64>],
+    quantized_db: &[turboquant::turboquant_prod::ProdQuantized],
+    ground_truth: &[Vec<usize>],
+    ks: &[usize],
+    tq: &TurboQuantProd,
+) -> Vec<f64> {
+    let num_queries = queries.len();
+    let max_k = *ks.iter().max().unwrap();
+
+    let mut recalls = vec![0.0f64; ks.len()];
+
+    for (qi, query) in queries.iter().enumerate() {
+        let mut scored: Vec<(usize, f64)> = quantized_db
+            .iter()
+            .enumerate()
+            .map(|(i, qv)| (i, tq.estimate_inner_product(qv, query).unwrap()))
+            .collect();
+        scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+
+        let approx_top: Vec<usize> = scored.iter().take(max_k).map(|(i, _)| *i).collect();
+
+        for (ki, &k) in ks.iter().enumerate() {
+            let true_top_k: std::collections::HashSet<usize> =
+                ground_truth[qi].iter().take(k).copied().collect();
+            let found = approx_top
+                .iter()
+                .take(k)
+                .filter(|i| true_top_k.contains(i))
+                .count();
+            recalls[ki] += found as f64 / k as f64;
+        }
+    }
+
+    recalls.iter().map(|r| r / num_queries as f64).collect()
 }
 
 /// Benchmark KV cache incremental append performance.
