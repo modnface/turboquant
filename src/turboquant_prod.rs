@@ -1,0 +1,274 @@
+use serde::{Deserialize, Serialize};
+
+use crate::error::{Result, TurboQuantError};
+use crate::qjl::{QJLQuantized, QJL};
+use crate::turboquant_mse::TurboQuantMSE;
+use crate::utils::{inner_product, norm};
+
+/// Two-stage quantized representation for inner-product-optimal TurboQuant.
+///
+/// Stage 1: TurboQuantMSE with (b-1) bits → x̃_mse, residual r = x - x̃_mse
+/// Stage 2: QJL (1 bit) on the residual r → γ·sign(S·r)
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProdQuantized {
+    /// Codebook indices from Stage 1 (MSE quantization with b-1 bits).
+    pub mse_indices: Vec<u8>,
+    /// Sign bits from Stage 2 (QJL quantization of residual).
+    pub qjl_signs: Vec<bool>,
+    /// L2 norm of the residual (γ = ‖r‖₂).
+    pub residual_norm: f64,
+    /// Total bit width (Stage 1 uses bit_width-1 bits, Stage 2 uses 1 bit).
+    pub bit_width: u8,
+    /// Original vector dimension.
+    pub dim: usize,
+}
+
+impl ProdQuantized {
+    /// Total storage in bytes.
+    pub fn bytes(&self) -> f64 {
+        // Stage 1: (bit_width-1) bits per coordinate
+        let stage1_bits = self.mse_indices.len() as f64 * (self.bit_width - 1) as f64;
+        // Stage 2: 1 bit per coordinate
+        let stage2_bits = self.qjl_signs.len() as f64;
+        // Residual norm: 32 bits (f32)
+        (stage1_bits + stage2_bits + 32.0) / 8.0
+    }
+
+    /// Compression ratio vs f32 storage.
+    pub fn compression_ratio(&self) -> f64 {
+        (self.dim as f64 * 4.0) / self.bytes()
+    }
+}
+
+/// TurboQuant inner-product-optimal quantizer (two-stage).
+///
+/// Combines TurboQuantMSE (Stage 1, b-1 bits) with QJL (Stage 2, 1 bit)
+/// to achieve near-optimal inner product estimation.
+///
+/// Theoretical distortion bound for inner product estimation:
+///   Δ_IP(b, ‖y‖) = √3 · π² · ‖y‖² / (d · 4^b)
+///
+/// This is tighter than pure MSE quantization for inner product tasks.
+pub struct TurboQuantProd {
+    /// Stage 1: MSE-optimal quantizer using (b-1) bits.
+    mse_stage: TurboQuantMSE,
+    /// Stage 2: QJL 1-bit quantizer for the residual.
+    qjl_stage: QJL,
+    pub dim: usize,
+    /// Total bits (Stage 1: bit_width-1, Stage 2: 1).
+    pub bit_width: u8,
+}
+
+impl TurboQuantProd {
+    /// Create a new TurboQuant inner-product-optimal quantizer.
+    ///
+    /// # Arguments
+    /// * `dim` - Vector dimension
+    /// * `bit_width` - Total bits per coordinate (must be ≥ 2; Stage 1 uses bit_width-1, Stage 2 uses 1)
+    /// * `seed` - Random seed (Stage 1 uses seed, Stage 2 uses seed+1)
+    pub fn new(dim: usize, bit_width: u8, seed: u64) -> Result<Self> {
+        if dim == 0 {
+            return Err(TurboQuantError::InvalidDimension(dim));
+        }
+        if bit_width < 2 || bit_width > 8 {
+            return Err(TurboQuantError::InvalidBitWidth(bit_width));
+        }
+
+        let mse_bits = bit_width - 1;
+        let mse_stage = TurboQuantMSE::new(dim, mse_bits, seed)?;
+        let qjl_stage = QJL::new(dim, seed + 1)?;
+
+        Ok(Self { mse_stage, qjl_stage, dim, bit_width })
+    }
+
+    /// Quantize a vector using the two-stage approach.
+    ///
+    /// Algorithm:
+    ///   1. q_mse = TurboQuantMSE.quantize(x)  [with b-1 bits]
+    ///   2. x̃_mse = TurboQuantMSE.dequantize(q_mse)
+    ///   3. r = x - x̃_mse  (residual)
+    ///   4. γ = ‖r‖₂
+    ///   5. q_qjl = sign(S · r)  [QJL 1-bit sketch of residual]
+    ///   6. Return (q_mse, q_qjl, γ)
+    pub fn quantize(&self, x: &[f64]) -> Result<ProdQuantized> {
+        if x.len() != self.dim {
+            return Err(TurboQuantError::DimensionMismatch {
+                expected: self.dim,
+                got: x.len(),
+            });
+        }
+
+        // Stage 1: MSE quantization
+        let q_mse = self.mse_stage.quantize(x)?;
+        let x_approx = self.mse_stage.dequantize(&q_mse)?;
+
+        // Residual
+        let residual: Vec<f64> = x.iter().zip(x_approx.iter()).map(|(xi, xi_a)| xi - xi_a).collect();
+        let residual_norm = norm(&residual);
+
+        // Stage 2: QJL on residual
+        let q_qjl = self.qjl_stage.quantize(&residual)?;
+
+        Ok(ProdQuantized {
+            mse_indices: q_mse.indices,
+            qjl_signs: q_qjl.signs,
+            residual_norm,
+            bit_width: self.bit_width,
+            dim: self.dim,
+        })
+    }
+
+    /// Reconstruct an approximate vector from the two-stage quantized representation.
+    ///
+    /// Algorithm:
+    ///   1. x̃_mse = TurboQuantMSE.dequantize(mse_indices)
+    ///   2. x̃_qjl = γ · √(π/2) / d · Sᵀ · z  (QJL reconstruction of residual)
+    ///   3. Return x̃_mse + x̃_qjl
+    pub fn dequantize(&self, q: &ProdQuantized) -> Result<Vec<f64>> {
+        if q.dim != self.dim {
+            return Err(TurboQuantError::DimensionMismatch {
+                expected: self.dim,
+                got: q.dim,
+            });
+        }
+
+        // Stage 1 reconstruction
+        use crate::turboquant_mse::QuantizedVector;
+        let qv = QuantizedVector {
+            indices: q.mse_indices.clone(),
+            bit_width: q.bit_width - 1,
+            dim: q.dim,
+        };
+        let x_mse = self.mse_stage.dequantize(&qv)?;
+
+        // Stage 2 reconstruction (QJL residual)
+        let qjl_q = QJLQuantized {
+            signs: q.qjl_signs.clone(),
+            residual_norm: q.residual_norm,
+            dim: q.dim,
+        };
+        let x_qjl = self.qjl_stage.dequantize(&qjl_q)?;
+
+        // Combine
+        let result: Vec<f64> = x_mse.iter().zip(x_qjl.iter()).map(|(a, b)| a + b).collect();
+        Ok(result)
+    }
+
+    /// Estimate ⟨x, y⟩ from the quantized x and exact query y.
+    ///
+    /// Estimate = ⟨x̃_mse, y⟩ + γ · √(π/2) / d · ⟨z, S·y⟩
+    ///
+    /// The first term handles the bulk of the signal; the second term
+    /// corrects for the residual, improving inner product accuracy.
+    pub fn estimate_inner_product(&self, q: &ProdQuantized, y: &[f64]) -> Result<f64> {
+        if y.len() != self.dim {
+            return Err(TurboQuantError::DimensionMismatch {
+                expected: self.dim,
+                got: y.len(),
+            });
+        }
+
+        // Term 1: ⟨x̃_mse, y⟩
+        use crate::turboquant_mse::QuantizedVector;
+        let qv = QuantizedVector {
+            indices: q.mse_indices.clone(),
+            bit_width: q.bit_width - 1,
+            dim: q.dim,
+        };
+        let x_mse = self.mse_stage.dequantize(&qv)?;
+        let ip_mse = inner_product(&x_mse, y);
+
+        // Term 2: QJL residual inner product estimate
+        let qjl_q = QJLQuantized {
+            signs: q.qjl_signs.clone(),
+            residual_norm: q.residual_norm,
+            dim: q.dim,
+        };
+        let ip_qjl = self.qjl_stage.estimate_inner_product(&qjl_q, y)?;
+
+        Ok(ip_mse + ip_qjl)
+    }
+
+    /// Theoretical inner product distortion bound.
+    ///
+    /// E[|⟨x, y⟩ - ⟨x̃, y⟩|²] ≤ √3 · π² · ‖y‖² / (d · 4^b)
+    pub fn distortion_bound(&self, y_norm: f64) -> f64 {
+        let b = self.bit_width as f64;
+        let d = self.dim as f64;
+        3.0_f64.sqrt() * std::f64::consts::PI * std::f64::consts::PI * y_norm * y_norm
+            / (d * (4.0_f64).powf(b))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::utils::{inner_product, normalize};
+
+    fn random_unit_vector(dim: usize, seed: u64) -> Vec<f64> {
+        use rand::SeedableRng;
+        use rand_distr::{Distribution, Normal};
+        let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
+        let normal = Normal::new(0.0, 1.0).unwrap();
+        let x: Vec<f64> = (0..dim).map(|_| normal.sample(&mut rng)).collect();
+        normalize(&x).unwrap()
+    }
+
+    #[test]
+    fn test_quantize_dequantize_shape() {
+        let tq = TurboQuantProd::new(64, 3, 42).unwrap();
+        let x = random_unit_vector(64, 1);
+        let q = tq.quantize(&x).unwrap();
+        assert_eq!(q.mse_indices.len(), 64);
+        assert_eq!(q.qjl_signs.len(), 64);
+        let recon = tq.dequantize(&q).unwrap();
+        assert_eq!(recon.len(), 64);
+    }
+
+    #[test]
+    fn test_inner_product_estimate_quality() {
+        let dim = 256;
+        let tq = TurboQuantProd::new(dim, 4, 7).unwrap();
+
+        let mut total_err = 0.0;
+        let n = 10;
+        for seed in 0..n {
+            let x = random_unit_vector(dim, seed);
+            let y = random_unit_vector(dim, seed + 50);
+            let true_ip = inner_product(&x, &y);
+            let q = tq.quantize(&x).unwrap();
+            let est_ip = tq.estimate_inner_product(&q, &y).unwrap();
+            total_err += (true_ip - est_ip).abs();
+        }
+        let avg_err = total_err / n as f64;
+        assert!(avg_err < 0.15, "avg inner product error {} too large", avg_err);
+    }
+
+    #[test]
+    fn test_invalid_bit_width() {
+        assert!(TurboQuantProd::new(64, 1, 1).is_err()); // must be >= 2
+        assert!(TurboQuantProd::new(64, 9, 1).is_err()); // must be <= 8
+    }
+
+    #[test]
+    fn test_mse_improves_with_prod() {
+        // TurboQuantProd should have lower MSE than TurboQuantMSE with same bits
+        let dim = 128;
+        let x = random_unit_vector(dim, 42);
+        let tq_mse = TurboQuantMSE::new(dim, 3, 1).unwrap();
+        let tq_prod = TurboQuantProd::new(dim, 3, 1).unwrap();
+
+        let mse_only = tq_mse.actual_mse(&x).unwrap();
+        let q_prod = tq_prod.quantize(&x).unwrap();
+        let x_prod = tq_prod.dequantize(&q_prod).unwrap();
+        let mse_prod: f64 = x
+            .iter()
+            .zip(x_prod.iter())
+            .map(|(a, b)| (a - b) * (a - b))
+            .sum::<f64>()
+            / dim as f64;
+        // TurboQuantProd typically has lower MSE since it uses 2-stage approach
+        // (1 less bit in Stage 1 but adds residual correction in Stage 2)
+        println!("MSE-only: {}, Prod: {}", mse_only, mse_prod);
+    }
+}

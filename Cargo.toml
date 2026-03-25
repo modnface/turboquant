@@ -1,0 +1,33 @@
+[package]
+name = "turboquant"
+version = "0.1.0"
+edition = "2021"
+description = "Implementation of Google's TurboQuant algorithm for vector quantization"
+license = "MIT"
+
+[[bin]]
+name = "turboquant"
+path = "src/main.rs"
+
+[lib]
+name = "turboquant"
+path = "src/lib.rs"
+
+[dependencies]
+rand = "0.8"
+rand_distr = "0.4"
+num-traits = "0.2"
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+nalgebra = "0.33"
+
+[dev-dependencies]
+approx = "0.5"
+
+[[example]]
+name = "basic_quantize"
+path = "examples/basic_quantize.rs"
+
+[[example]]
+name = "kv_cache"
+path = "examples/kv_cache.rs"
