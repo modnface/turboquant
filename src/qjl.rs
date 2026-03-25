@@ -67,7 +67,11 @@ impl QJL {
         let projection = DMatrix::from_vec(dim, dim, data);
         let projection_t = projection.transpose();
 
-        Ok(Self { projection, projection_t, dim })
+        Ok(Self {
+            projection,
+            projection_t,
+            dim,
+        })
     }
 
     /// Compute the QJL sketch: q = sign(S · x).
@@ -112,7 +116,11 @@ impl QJL {
             });
         }
 
-        let z: Vec<f64> = q.signs.iter().map(|&s| if s { 1.0 } else { -1.0 }).collect();
+        let z: Vec<f64> = q
+            .signs
+            .iter()
+            .map(|&s| if s { 1.0 } else { -1.0 })
+            .collect();
         let zv = DVector::from_vec(z);
         let recon = &self.projection_t * zv;
 
@@ -146,7 +154,11 @@ impl QJL {
         let sy = &self.projection * yv;
 
         // z_j = sign bit: +1 or -1
-        let z: Vec<f64> = q.signs.iter().map(|&s| if s { 1.0 } else { -1.0 }).collect();
+        let z: Vec<f64> = q
+            .signs
+            .iter()
+            .map(|&s| if s { 1.0 } else { -1.0 })
+            .collect();
 
         // ⟨z, S·y⟩
         let dot: f64 = z.iter().zip(sy.iter()).map(|(zi, syi)| zi * syi).sum();
@@ -208,7 +220,11 @@ mod tests {
 
         let avg_err = total_err / n_trials as f64;
         // Average error should be well under 0.3 for dim=512
-        assert!(avg_err < 0.3, "average inner product error {} too large", avg_err);
+        assert!(
+            avg_err < 0.3,
+            "average inner product error {} too large",
+            avg_err
+        );
     }
 
     #[test]

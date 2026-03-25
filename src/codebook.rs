@@ -24,12 +24,20 @@ impl Codebook {
 
     /// Find the quantization index for a scalar value using binary search
     /// on the pre-computed decision boundaries.
+    ///
+    /// NaN values are mapped to the first centroid (index 0).
     pub fn quantize_scalar(&self, value: f64) -> u8 {
+        if value.is_nan() {
+            return 0;
+        }
         // boundaries.len() == num_levels - 1
         // Boundary i is between centroid i and centroid i+1.
         // Return i such that value is in [boundaries[i-1], boundaries[i]).
-        match self.boundaries.binary_search_by(|b| b.partial_cmp(&value).unwrap()) {
-            Ok(i) => i as u8,          // exact boundary hit → pick right side
+        match self
+            .boundaries
+            .binary_search_by(|b| b.partial_cmp(&value).unwrap_or(std::cmp::Ordering::Equal))
+        {
+            Ok(i) => i as u8, // exact boundary hit → pick right side
             Err(i) => i.min(self.centroids.len() - 1) as u8,
         }
     }
@@ -53,9 +61,9 @@ impl Codebook {
 ///      c_k = E[X | b_{k-1} ≤ X < b_k]
 ///   2. Given centroids, update boundaries as midpoints:
 ///      b_k = (c_k + c_{k+1}) / 2
-///   Repeat until convergence.
+///      Repeat until convergence.
 pub fn generate_codebook(dim: usize, bit_width: u8, iterations: usize) -> Result<Codebook> {
-    if bit_width < 1 || bit_width > 8 {
+    if !(1..=8).contains(&bit_width) {
         return Err(TurboQuantError::InvalidBitWidth(bit_width));
     }
     if dim == 0 {
@@ -77,10 +85,7 @@ pub fn generate_codebook(dim: usize, bit_width: u8, iterations: usize) -> Result
     // Lloyd-Max iterations
     for _ in 0..iterations {
         // Step 1: Update boundaries as midpoints of adjacent centroids
-        let boundaries: Vec<f64> = centroids
-            .windows(2)
-            .map(|w| (w[0] + w[1]) / 2.0)
-            .collect();
+        let boundaries: Vec<f64> = centroids.windows(2).map(|w| (w[0] + w[1]) / 2.0).collect();
 
         // Step 2: Update centroids as conditional means E[X | region]
         // We use numerical integration (Simpson's rule) over each Voronoi region.
@@ -99,12 +104,13 @@ pub fn generate_codebook(dim: usize, bit_width: u8, iterations: usize) -> Result
     }
 
     // Recompute final boundaries
-    let boundaries: Vec<f64> = centroids
-        .windows(2)
-        .map(|w| (w[0] + w[1]) / 2.0)
-        .collect();
+    let boundaries: Vec<f64> = centroids.windows(2).map(|w| (w[0] + w[1]) / 2.0).collect();
 
-    Ok(Codebook { centroids, boundaries, bit_width })
+    Ok(Codebook {
+        centroids,
+        boundaries,
+        bit_width,
+    })
 }
 
 /// Compute Lloyd-Max centroids: E[X | b_{k-1} ≤ X < b_k] for each region.
@@ -148,7 +154,7 @@ fn simpson_integrate<F>(a: f64, b: f64, n: usize, f: F) -> (f64, f64)
 where
     F: Fn(f64) -> (f64, f64),
 {
-    let n = if n % 2 == 0 { n } else { n + 1 };
+    let n = if n.is_multiple_of(2) { n } else { n + 1 };
     let h = (b - a) / n as f64;
     let (f0, g0) = f(a);
     let (fn_, gn) = f(b);
@@ -173,15 +179,17 @@ pub struct CodebookCache {
 
 impl CodebookCache {
     pub fn new() -> Self {
-        Self { books: std::collections::HashMap::new() }
+        Self {
+            books: std::collections::HashMap::new(),
+        }
     }
 
     /// Get or generate a codebook. Uses 100 Lloyd-Max iterations.
     pub fn get_or_generate(&mut self, dim: usize, bit_width: u8) -> Result<&Codebook> {
         let key = (dim, bit_width);
-        if !self.books.contains_key(&key) {
+        if let std::collections::hash_map::Entry::Vacant(e) = self.books.entry(key) {
             let cb = generate_codebook(dim, bit_width, 100)?;
-            self.books.insert(key, cb);
+            e.insert(cb);
         }
         Ok(&self.books[&key])
     }
@@ -226,8 +234,32 @@ mod tests {
             let idx = cb.quantize_scalar(val);
             let recon = cb.dequantize_scalar(idx);
             // Reconstruction should be "close" to original (within half the codebook range)
-            assert!((val - recon).abs() < 0.5, "val={}, recon={}, idx={}", val, recon, idx);
+            assert!(
+                (val - recon).abs() < 0.5,
+                "val={}, recon={}, idx={}",
+                val,
+                recon,
+                idx
+            );
         }
+    }
+
+    #[test]
+    fn test_invalid_bit_width() {
+        assert!(generate_codebook(64, 0, 50).is_err());
+        assert!(generate_codebook(64, 9, 50).is_err());
+    }
+
+    #[test]
+    fn test_invalid_dimension() {
+        assert!(generate_codebook(0, 4, 50).is_err());
+    }
+
+    #[test]
+    fn test_quantize_nan_returns_zero() {
+        let cb = generate_codebook(64, 2, 50).unwrap();
+        let idx = cb.quantize_scalar(f64::NAN);
+        assert_eq!(idx, 0);
     }
 
     #[test]

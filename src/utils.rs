@@ -9,7 +9,7 @@ pub fn norm(x: &[f64]) -> f64 {
 pub fn normalize(x: &[f64]) -> Result<Vec<f64>> {
     let n = norm(x);
     if n < 1e-12 {
-        return Err(TurboQuantError::NotUnitVector(n));
+        return Err(TurboQuantError::ZeroVector(n));
     }
     Ok(x.iter().map(|v| v / n).collect())
 }
@@ -58,7 +58,8 @@ fn lgamma(x: f64) -> f64 {
         return f64::INFINITY;
     }
     // Lanczos approximation (coefficients g=7, n=9)
-    let g = 7.0_f64;
+    // Allow excessive precision: these are standard Lanczos coefficients that must be exact.
+    #[allow(clippy::excessive_precision)]
     let c = [
         0.99999999999980993,
         676.5203681218851,
@@ -70,11 +71,10 @@ fn lgamma(x: f64) -> f64 {
         9.9843695780195716e-6,
         1.5056327351493116e-7,
     ];
+    let g = 7.0_f64;
     if x < 0.5 {
         // Reflection formula: Gamma(x)*Gamma(1-x) = pi/sin(pi*x)
-        return std::f64::consts::PI.ln()
-            - (std::f64::consts::PI * x).sin().ln()
-            - lgamma(1.0 - x);
+        return std::f64::consts::PI.ln() - (std::f64::consts::PI * x).sin().ln() - lgamma(1.0 - x);
     }
     let x = x - 1.0;
     let mut a = c[0];
@@ -102,6 +102,8 @@ pub fn sample_beta_marginal(dim: usize, u: f64) -> f64 {
 /// Normal inverse CDF (probit function) via rational approximation.
 pub fn normal_icdf(p: f64) -> f64 {
     // Beasley-Springer-Moro approximation
+    // Allow excessive precision: these are standard rational approximation coefficients.
+    #[allow(clippy::excessive_precision)]
     let a = [
         -3.969683028665376e+01,
         2.209460984245205e+02,
@@ -228,12 +230,55 @@ mod tests {
     }
 
     #[test]
+    fn test_normalize_zero_vector() {
+        let x = vec![0.0, 0.0, 0.0];
+        let result = normalize(&x);
+        assert!(result.is_err());
+        assert!(
+            matches!(result, Err(TurboQuantError::ZeroVector(_))),
+            "Expected ZeroVector error"
+        );
+    }
+
+    #[test]
+    fn test_norm_empty_vector() {
+        let x: Vec<f64> = vec![];
+        assert!((norm(&x) - 0.0).abs() < 1e-15);
+    }
+
+    #[test]
+    fn test_inner_product_empty() {
+        let x: Vec<f64> = vec![];
+        let y: Vec<f64> = vec![];
+        assert!((inner_product(&x, &y) - 0.0).abs() < 1e-15);
+    }
+
+    #[test]
+    fn test_beta_pdf_dim_1() {
+        // dim < 2 should return 0
+        assert_eq!(beta_pdf(0.5, 1), 0.0);
+        assert_eq!(beta_pdf(0.5, 0), 0.0);
+    }
+
+    #[test]
+    fn test_beta_pdf_at_boundary() {
+        // |x| >= 1 should return 0 for exact Beta
+        assert_eq!(beta_pdf(1.0, 10), 0.0);
+        assert_eq!(beta_pdf(-1.0, 10), 0.0);
+    }
+
+    #[test]
     fn test_beta_pdf_large_dim_gaussian() {
         // For large dim, should look like N(0, 1/d)
         let dim = 100usize;
         let x = 0.0;
         let pdf = beta_pdf(x, dim);
         let expected = (dim as f64 / (2.0 * std::f64::consts::PI)).sqrt();
-        assert!((pdf - expected).abs() / expected < 0.1, "pdf={}, expected={}", pdf, expected);
+        assert!(
+            (pdf - expected).abs() / expected < 0.1,
+            "pdf={}, expected={}",
+            pdf,
+            expected
+        );
     }
 }

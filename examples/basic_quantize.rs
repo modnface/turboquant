@@ -49,7 +49,11 @@ fn main() {
         let x_approx = tq.dequantize(&q).expect("Dequantization failed");
 
         // Actual MSE
-        let mse: f64 = x.iter().zip(x_approx.iter()).map(|(a, b)| (a - b) * (a - b)).sum::<f64>()
+        let mse: f64 = x
+            .iter()
+            .zip(x_approx.iter())
+            .map(|(a, b)| (a - b) * (a - b))
+            .sum::<f64>()
             / dim as f64;
 
         let bound = tq.distortion_bound();
@@ -87,7 +91,9 @@ fn main() {
     for bits in [2u8, 3, 4] {
         let tq = TurboQuantProd::new(dim, bits, seed).expect("Failed to create TurboQuantProd");
         let q = tq.quantize(&x).expect("Quantization failed");
-        let est_ip = tq.estimate_inner_product(&q, &query).expect("Estimation failed");
+        let est_ip = tq
+            .estimate_inner_product(&q, &query)
+            .expect("Estimation failed");
         let err = (true_ip - est_ip).abs();
 
         println!(
@@ -128,6 +134,12 @@ fn main() {
         (sum_mse / n_trials as f64, sum_ip_err / n_trials as f64)
     };
     println!("  Mean MSE (4-bit TurboQuantMSE)       : {:.8}", total_mse);
-    println!("  Theor. bound                          : {:.8}", tq_stat.distortion_bound());
-    println!("  Mean |IP error| (4-bit TurboQuantProd): {:.6}", total_ip_err);
+    println!(
+        "  Theor. bound                          : {:.8}",
+        tq_stat.distortion_bound()
+    );
+    println!(
+        "  Mean |IP error| (4-bit TurboQuantProd): {:.6}",
+        total_ip_err
+    );
 }

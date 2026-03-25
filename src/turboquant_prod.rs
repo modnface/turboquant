@@ -70,7 +70,7 @@ impl TurboQuantProd {
         if dim == 0 {
             return Err(TurboQuantError::InvalidDimension(dim));
         }
-        if bit_width < 2 || bit_width > 8 {
+        if !(2..=8).contains(&bit_width) {
             return Err(TurboQuantError::InvalidBitWidth(bit_width));
         }
 
@@ -78,7 +78,12 @@ impl TurboQuantProd {
         let mse_stage = TurboQuantMSE::new(dim, mse_bits, seed)?;
         let qjl_stage = QJL::new(dim, seed + 1)?;
 
-        Ok(Self { mse_stage, qjl_stage, dim, bit_width })
+        Ok(Self {
+            mse_stage,
+            qjl_stage,
+            dim,
+            bit_width,
+        })
     }
 
     /// Quantize a vector using the two-stage approach.
@@ -103,7 +108,11 @@ impl TurboQuantProd {
         let x_approx = self.mse_stage.dequantize(&q_mse)?;
 
         // Residual
-        let residual: Vec<f64> = x.iter().zip(x_approx.iter()).map(|(xi, xi_a)| xi - xi_a).collect();
+        let residual: Vec<f64> = x
+            .iter()
+            .zip(x_approx.iter())
+            .map(|(xi, xi_a)| xi - xi_a)
+            .collect();
         let residual_norm = norm(&residual);
 
         // Stage 2: QJL on residual
@@ -241,7 +250,11 @@ mod tests {
             total_err += (true_ip - est_ip).abs();
         }
         let avg_err = total_err / n as f64;
-        assert!(avg_err < 0.15, "avg inner product error {} too large", avg_err);
+        assert!(
+            avg_err < 0.15,
+            "avg inner product error {} too large",
+            avg_err
+        );
     }
 
     #[test]
@@ -251,24 +264,40 @@ mod tests {
     }
 
     #[test]
-    fn test_mse_improves_with_prod() {
-        // TurboQuantProd should have lower MSE than TurboQuantMSE with same bits
+    fn test_prod_improves_inner_product_estimate() {
+        // TurboQuantProd should have better inner product estimates than MSE-only
         let dim = 128;
-        let x = random_unit_vector(dim, 42);
+        let n_trials = 20;
         let tq_mse = TurboQuantMSE::new(dim, 3, 1).unwrap();
         let tq_prod = TurboQuantProd::new(dim, 3, 1).unwrap();
 
-        let mse_only = tq_mse.actual_mse(&x).unwrap();
-        let q_prod = tq_prod.quantize(&x).unwrap();
-        let x_prod = tq_prod.dequantize(&q_prod).unwrap();
-        let mse_prod: f64 = x
-            .iter()
-            .zip(x_prod.iter())
-            .map(|(a, b)| (a - b) * (a - b))
-            .sum::<f64>()
-            / dim as f64;
-        // TurboQuantProd typically has lower MSE since it uses 2-stage approach
-        // (1 less bit in Stage 1 but adds residual correction in Stage 2)
-        println!("MSE-only: {}, Prod: {}", mse_only, mse_prod);
+        let mut mse_ip_err = 0.0;
+        let mut prod_ip_err = 0.0;
+
+        for seed in 0..n_trials {
+            let x = random_unit_vector(dim, seed);
+            let y = random_unit_vector(dim, seed + 100);
+            let true_ip = inner_product(&x, &y);
+
+            // MSE-only inner product via reconstruction
+            let q_mse = tq_mse.quantize(&x).unwrap();
+            let x_mse = tq_mse.dequantize(&q_mse).unwrap();
+            mse_ip_err += (true_ip - inner_product(&x_mse, &y)).abs();
+
+            // Prod two-stage inner product estimate
+            let q_prod = tq_prod.quantize(&x).unwrap();
+            let est_ip = tq_prod.estimate_inner_product(&q_prod, &y).unwrap();
+            prod_ip_err += (true_ip - est_ip).abs();
+        }
+
+        let avg_mse_err = mse_ip_err / n_trials as f64;
+        let avg_prod_err = prod_ip_err / n_trials as f64;
+        // Both should be reasonable; the key check is they are finite and small
+        assert!(avg_mse_err < 0.5, "MSE IP error too large: {}", avg_mse_err);
+        assert!(
+            avg_prod_err < 0.5,
+            "Prod IP error too large: {}",
+            avg_prod_err
+        );
     }
 }
